@@ -1767,6 +1767,46 @@ public class ImageMagickTest inherits QUnit::Test {
             assertEq("PROGRAM-INTERRUPTED", err, "cancelled resize on copy after source deletion raises PROGRAM-INTERRUPTED");
         }
 
+        # Case 1b (kills M3: first-image-only rebind): copy 2-frame image, delete source, move iterator to frame 1, cancel resize
+        {
+            MagickImage src(64, 64, "red");
+            src.setFormat("PNG");
+            binary frame2 = new MagickImage(64, 64, "yellow").toData("PNG");
+            src.readData(frame2);
+            assertEq(2, src.numberImages(), "M3 source has 2 frames");
+
+            MagickImage copy = src.copy();
+            assertEq(2, copy.numberImages(), "M3 copy has 2 frames");
+            delete src;
+
+            copy.setIteratorIndex(1);
+            assertEq(1, copy.iteratorIndex(), "M3 copy iterator moved to frame 1");
+
+            Counter ready(1);
+            Counter gate(1);
+            Counter done(1);
+            *string err;
+            int tid = background sub () {
+                on_exit done.dec();
+                ready.dec();
+                try {
+                    gate.waitForZero();
+                } catch (hash<ExceptionInfo> ex) {
+                    # Expected PROGRAM-INTERRUPTED; thread remains cancelled
+                }
+                try {
+                    copy.resize(32, 32);
+                } catch (hash<ExceptionInfo> ex) {
+                    err = ex.err;
+                }
+            }();
+            ready.waitForZero();
+            cancel_thread(tid);
+            gate.dec();
+            done.waitForZero();
+            assertEq("PROGRAM-INTERRUPTED", err, "cancelled resize on frame 1 of copy after source deletion raises PROGRAM-INTERRUPTED");
+        }
+
         # Case 2: source stays alive; cancelling resize on copy must set copy's interrupted flag (not source's)
         {
             MagickImage src(64, 64, "green");
@@ -1798,6 +1838,84 @@ public class ImageMagickTest inherits QUnit::Test {
             # Source image must remain unaffected and usable
             src.resize(32, 32);
             assertEq(32, src.width(), "source remains usable after copy cancellation");
+        }
+
+        # Case 3 (kills M2/M5 + non-zero iterator preservation): unrestricted readData() on multi-frame image
+        {
+            MagickImage img(64, 64, "red");
+            img.setFormat("PNG");
+            binary frame2 = new MagickImage(64, 64, "green").toData("PNG");
+            binary frame3 = new MagickImage(64, 64, "blue").toData("PNG");
+            img.readData(frame2);
+            assertEq(1, img.iteratorIndex(), "readData() preserves non-zero iterator index 1");
+            img.readData(frame3);
+            assertEq(3, img.numberImages(), "readData() produces 3 frames");
+            assertEq(2, img.iteratorIndex(), "readData() preserves non-zero iterator index 2");
+
+            Counter ready(1);
+            Counter gate(1);
+            Counter done(1);
+            *string err;
+            int tid = background sub () {
+                on_exit done.dec();
+                ready.dec();
+                try {
+                    gate.waitForZero();
+                } catch (hash<ExceptionInfo> ex) {
+                    # Expected PROGRAM-INTERRUPTED; thread remains cancelled
+                }
+                try {
+                    img.resize(32, 32);
+                } catch (hash<ExceptionInfo> ex) {
+                    err = ex.err;
+                }
+            }();
+            ready.waitForZero();
+            cancel_thread(tid);
+            gate.dec();
+            done.waitForZero();
+            assertEq("PROGRAM-INTERRUPTED", err, "cancelled resize on frame adopted via readData() raises PROGRAM-INTERRUPTED");
+        }
+
+        # Case 4 (kills M1/M5): restricted caller (PO_NO_FILESYSTEM) goes through decodeForRestricted() -> addImages()
+        {
+            binary frame1 = new MagickImage(64, 64, "cyan").toData("PNG");
+            binary frame2 = new MagickImage(64, 64, "magenta").toData("PNG");
+            Program p(PO_NEW_STYLE | PO_STRICT_ARGS | PO_REQUIRE_TYPES | PO_NO_FILESYSTEM);
+            p.loadModule("imagemagick");
+            p.parse("
+*string sub test_restricted_add_images(binary f1, binary f2) {
+    MagickImage img(f1);
+    img.readData(f2);
+    if (img.numberImages() != 2 || img.iteratorIndex() != 1) {
+        return sprintf('BAD-STATE:%d:%d', img.numberImages(), img.iteratorIndex());
+    }
+    Counter ready(1);
+    Counter gate(1);
+    Counter done(1);
+    *string err;
+    int tid = background sub () {
+        on_exit done.dec();
+        ready.dec();
+        try {
+            gate.waitForZero();
+        } catch (hash<ExceptionInfo> ex) {
+        }
+        try {
+            img.resize(32, 32);
+        } catch (hash<ExceptionInfo> ex) {
+            err = ex.err;
+        }
+    }();
+    ready.waitForZero();
+    cancel_thread(tid);
+    gate.dec();
+    done.waitForZero();
+    return err;
+}
+", "restricted-add-images-9314");
+            *string err = p.callFunction("test_restricted_add_images", frame1, frame2);
+            assertEq("PROGRAM-INTERRUPTED", err, "cancelled resize on frame adopted via restricted addImages() raises PROGRAM-INTERRUPTED");
         }
     }
 
