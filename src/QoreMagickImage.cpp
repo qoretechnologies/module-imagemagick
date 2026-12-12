@@ -72,6 +72,16 @@ bool QoreMagickImage::checkInterrupted(ExceptionSink* xsink) {
     return false;
 }
 
+bool QoreMagickImage::checkOpResult(MagickBooleanType ok, const char* context, ExceptionSink* xsink) {
+    if (ok == MagickFalse) {
+        if (!checkInterrupted(xsink)) {
+            checkMagickError(wand, context, xsink);
+        }
+        return false;
+    }
+    return true;
+}
+
 //! returns a new wand with the data decoded for restricted calling code, or nullptr if an exception was raised
 /** The format that ImageMagick would decode the data in is decided on the data first (getDecodeFormat()) and checked
     (checkDecodeFormat()), and the data is then decoded in that format: ImageMagick does not detect it again, so it
@@ -300,11 +310,7 @@ QoreMagickImage::QoreMagickImage(const char* path, ExceptionSink* xsink) : wand(
         }
         return;
     }
-    if (MagickReadImage(wand, path) == MagickFalse) {
-        if (!checkInterrupted(xsink)) {
-            checkMagickError(wand, "error reading image file", xsink);
-        }
-    }
+    checkOpResult(MagickReadImage(wand, path), "error reading image file", xsink);
 }
 
 QoreMagickImage::QoreMagickImage(const BinaryNode* data, ExceptionSink* xsink) : wand(NewMagickWand()) {
@@ -322,11 +328,7 @@ QoreMagickImage::QoreMagickImage(const BinaryNode* data, ExceptionSink* xsink) :
         }
         return;
     }
-    if (MagickReadImageBlob(wand, data->getPtr(), data->size()) == MagickFalse) {
-        if (!checkInterrupted(xsink)) {
-            checkMagickError(wand, "error reading image from binary data", xsink);
-        }
-    }
+    checkOpResult(MagickReadImageBlob(wand, data->getPtr(), data->size()), "error reading image from binary data", xsink);
 }
 
 QoreMagickImage::QoreMagickImage(const BinaryNode* data, const char* format,
@@ -347,20 +349,14 @@ QoreMagickImage::QoreMagickImage(const BinaryNode* data, const char* format,
         return;
     }
     MagickSetFormat(wand, format);
-    if (MagickReadImageBlob(wand, data->getPtr(), data->size()) == MagickFalse) {
-        if (!checkInterrupted(xsink)) {
-            checkMagickError(wand, "error reading image from binary data with format", xsink);
-        }
-    }
+    checkOpResult(MagickReadImageBlob(wand, data->getPtr(), data->size()), "error reading image from binary data with format", xsink);
 }
 
 QoreMagickImage::QoreMagickImage(size_t width, size_t height, const char* background,
                                  ExceptionSink* xsink) : wand(NewMagickWand()) {
     setupProgressMonitor();
     PixelWandHelper pw(background);
-    if (MagickNewImage(wand, width, height, pw) == MagickFalse) {
-        checkMagickError(wand, "error creating new image", xsink);
-    }
+    checkOpResult(MagickNewImage(wand, width, height, pw), "error creating new image", xsink);
 }
 
 QoreMagickImage::QoreMagickImage(const QoreMagickImage& old,
@@ -398,11 +394,7 @@ void QoreMagickImage::readFile(const char* path, ExceptionSink* xsink) {
         return;
     }
     QoreAutoRWWriteLocker al(rwlock);
-    if (MagickReadImage(wand, path) == MagickFalse) {
-        if (!checkInterrupted(xsink)) {
-            checkMagickError(wand, "error reading image file", xsink);
-        }
-    }
+    checkOpResult(MagickReadImage(wand, path), "error reading image file", xsink);
 }
 
 void QoreMagickImage::readData(const BinaryNode* data, ExceptionSink* xsink) {
@@ -434,9 +426,7 @@ void QoreMagickImage::readData(const BinaryNode* data, ExceptionSink* xsink) {
         return;
     }
     QoreAutoRWWriteLocker al(rwlock);
-    if (MagickAddImage(wand, pw.get()) == MagickFalse) {
-        checkMagickError(wand, "error adding the images read from binary data", xsink);
-    } else {
+    if (checkOpResult(MagickAddImage(wand, pw.get()), "error adding the images read from binary data", xsink)) {
         rebindImageProgressMonitors();
     }
 }
@@ -459,11 +449,7 @@ void QoreMagickImage::readDataWithFormat(const BinaryNode* data, const char* for
     }
     QoreAutoRWWriteLocker al(rwlock);
     MagickSetFormat(wand, format);
-    if (MagickReadImageBlob(wand, data->getPtr(), data->size()) == MagickFalse) {
-        if (!checkInterrupted(xsink)) {
-            checkMagickError(wand, "error reading image from binary data with format", xsink);
-        }
-    }
+    checkOpResult(MagickReadImageBlob(wand, data->getPtr(), data->size()), "error reading image from binary data with format", xsink);
 }
 
 QoreHashNode* QoreMagickImage::pingFile(const char* path, ExceptionSink* xsink) {
@@ -527,11 +513,7 @@ void QoreMagickImage::writeFile(const char* path, ExceptionSink* xsink) {
     if (restricted && checkOutputFormat(path, false, xsink)) {
         return;
     }
-    if (MagickWriteImage(wand, path) == MagickFalse) {
-        if (!checkInterrupted(xsink)) {
-            checkMagickError(wand, "error writing image file", xsink);
-        }
-    }
+    checkOpResult(MagickWriteImage(wand, path), "error writing image file", xsink);
 }
 
 void QoreMagickImage::writeFiles(const char* path, bool adjoin, ExceptionSink* xsink) {
@@ -548,11 +530,7 @@ void QoreMagickImage::writeFiles(const char* path, bool adjoin, ExceptionSink* x
     if (restricted && checkOutputFormat(path, true, xsink)) {
         return;
     }
-    if (MagickWriteImages(wand, path, adjoin ? MagickTrue : MagickFalse) == MagickFalse) {
-        if (!checkInterrupted(xsink)) {
-            checkMagickError(wand, "error writing image files", xsink);
-        }
-    }
+    checkOpResult(MagickWriteImages(wand, path, adjoin ? MagickTrue : MagickFalse), "error writing image files", xsink);
 }
 
 BinaryNode* QoreMagickImage::toData(ExceptionSink* xsink) {
@@ -564,7 +542,13 @@ BinaryNode* QoreMagickImage::toData(ExceptionSink* xsink) {
     size_t length;
     unsigned char* data = MagickGetImageBlob(wand, &length);
     if (!data) {
-        checkMagickError(wand, "error getting image data", xsink);
+        if (!checkInterrupted(xsink)) {
+            checkMagickError(wand, "error getting image data", xsink);
+        }
+        return nullptr;
+    }
+    if (checkInterrupted(xsink)) {
+        MagickRelinquishMemory(data);
         return nullptr;
     }
     SimpleRefHolder<BinaryNode> rv(new BinaryNode());
@@ -589,9 +573,13 @@ BinaryNode* QoreMagickImage::toDataWithFormat(const char* format, ExceptionSink*
         MagickRelinquishMemory(old_format);
     }
     if (!data) {
-        if (!*xsink) {
+        if (!*xsink && !checkInterrupted(xsink)) {
             checkMagickError(wand, "error getting image data in format", xsink);
         }
+        return nullptr;
+    }
+    if (checkInterrupted(xsink)) {
+        MagickRelinquishMemory(data);
         return nullptr;
     }
     SimpleRefHolder<BinaryNode> rv(new BinaryNode());
@@ -624,9 +612,7 @@ QoreStringNode* QoreMagickImage::getFormat(ExceptionSink* xsink) {
 
 void QoreMagickImage::setFormat(const char* format, ExceptionSink* xsink) {
     QoreAutoRWWriteLocker al(rwlock);
-    if (MagickSetImageFormat(wand, format) == MagickFalse) {
-        checkMagickError(wand, "error setting image format", xsink);
-    }
+    checkOpResult(MagickSetImageFormat(wand, format), "error setting image format", xsink);
 }
 
 int64 QoreMagickImage::getDepth(ExceptionSink* xsink) {
@@ -636,9 +622,7 @@ int64 QoreMagickImage::getDepth(ExceptionSink* xsink) {
 
 void QoreMagickImage::setDepth(int64 depth, ExceptionSink* xsink) {
     QoreAutoRWWriteLocker al(rwlock);
-    if (MagickSetImageDepth(wand, static_cast<size_t>(depth)) == MagickFalse) {
-        checkMagickError(wand, "error setting image depth", xsink);
-    }
+    checkOpResult(MagickSetImageDepth(wand, static_cast<size_t>(depth)), "error setting image depth", xsink);
 }
 
 QoreStringNode* QoreMagickImage::getColorspace(ExceptionSink* xsink) {
@@ -652,9 +636,7 @@ void QoreMagickImage::setColorspace(const char* cs, ExceptionSink* xsink) {
     if (*xsink) {
         return;
     }
-    if (MagickSetImageColorspace(wand, cst) == MagickFalse) {
-        checkMagickError(wand, "error setting colorspace", xsink);
-    }
+    checkOpResult(MagickSetImageColorspace(wand, cst), "error setting colorspace", xsink);
 }
 
 QoreStringNode* QoreMagickImage::getImageType(ExceptionSink* xsink) {
@@ -674,9 +656,7 @@ QoreHashNode* QoreMagickImage::getResolution(ExceptionSink* xsink) {
 
 void QoreMagickImage::setResolution(double x, double y, ExceptionSink* xsink) {
     QoreAutoRWWriteLocker al(rwlock);
-    if (MagickSetImageResolution(wand, x, y) == MagickFalse) {
-        checkMagickError(wand, "error setting resolution", xsink);
-    }
+    checkOpResult(MagickSetImageResolution(wand, x, y), "error setting resolution", xsink);
 }
 
 int64 QoreMagickImage::getCompressionQuality(ExceptionSink* xsink) {
@@ -686,9 +666,7 @@ int64 QoreMagickImage::getCompressionQuality(ExceptionSink* xsink) {
 
 void QoreMagickImage::setCompressionQuality(int64 quality, ExceptionSink* xsink) {
     QoreAutoRWWriteLocker al(rwlock);
-    if (MagickSetImageCompressionQuality(wand, static_cast<size_t>(quality)) == MagickFalse) {
-        checkMagickError(wand, "error setting compression quality", xsink);
-    }
+    checkOpResult(MagickSetImageCompressionQuality(wand, static_cast<size_t>(quality)), "error setting compression quality", xsink);
 }
 
 QoreStringNode* QoreMagickImage::getSignature(ExceptionSink* xsink) {
@@ -790,16 +768,12 @@ QoreHashNode* QoreMagickImage::getProperties(const char* pattern, ExceptionSink*
 
 void QoreMagickImage::setProperty(const char* name, const char* value, ExceptionSink* xsink) {
     QoreAutoRWWriteLocker al(rwlock);
-    if (MagickSetImageProperty(wand, name, value) == MagickFalse) {
-        checkMagickError(wand, "error setting image property", xsink);
-    }
+    checkOpResult(MagickSetImageProperty(wand, name, value), "error setting image property", xsink);
 }
 
 void QoreMagickImage::deleteProperty(const char* name, ExceptionSink* xsink) {
     QoreAutoRWWriteLocker al(rwlock);
-    if (MagickDeleteImageProperty(wand, name) == MagickFalse) {
-        checkMagickError(wand, "error deleting image property", xsink);
-    }
+    checkOpResult(MagickDeleteImageProperty(wand, name), "error deleting image property", xsink);
 }
 
 BinaryNode* QoreMagickImage::getProfile(const char* name, ExceptionSink* xsink) {
@@ -817,9 +791,7 @@ BinaryNode* QoreMagickImage::getProfile(const char* name, ExceptionSink* xsink) 
 
 void QoreMagickImage::setProfile(const char* name, const BinaryNode* data, ExceptionSink* xsink) {
     QoreAutoRWWriteLocker al(rwlock);
-    if (MagickSetImageProfile(wand, name, data->getPtr(), data->size()) == MagickFalse) {
-        checkMagickError(wand, "error setting image profile", xsink);
-    }
+    checkOpResult(MagickSetImageProfile(wand, name, data->getPtr(), data->size()), "error setting image profile", xsink);
 }
 
 QoreListNode* QoreMagickImage::getProfileNames(ExceptionSink* xsink) {
@@ -840,9 +812,7 @@ QoreListNode* QoreMagickImage::getProfileNames(ExceptionSink* xsink) {
 
 void QoreMagickImage::strip(ExceptionSink* xsink) {
     QoreAutoRWWriteLocker al(rwlock);
-    if (MagickStripImage(wand) == MagickFalse) {
-        checkMagickError(wand, "error stripping image", xsink);
-    }
+    checkOpResult(MagickStripImage(wand), "error stripping image", xsink);
 }
 
 // --- Resize ---
@@ -853,41 +823,28 @@ void QoreMagickImage::resize(int64 width, int64 height, const char* filter, Exce
     if (*xsink) {
         return;
     }
-    if (MagickResizeImage(wand, static_cast<size_t>(width), static_cast<size_t>(height), ft) == MagickFalse) {
-        if (!checkInterrupted(xsink)) {
-            checkMagickError(wand, "error resizing image", xsink);
-        }
-    } else {
-        checkInterrupted(xsink);
-    }
+    checkOpResult(MagickResizeImage(wand, static_cast<size_t>(width), static_cast<size_t>(height), ft),
+                  "error resizing image", xsink);
 }
 
 void QoreMagickImage::scale(int64 width, int64 height, ExceptionSink* xsink) {
     QoreAutoRWWriteLocker al(rwlock);
-    if (MagickScaleImage(wand, static_cast<size_t>(width), static_cast<size_t>(height)) == MagickFalse) {
-        checkMagickError(wand, "error scaling image", xsink);
-    }
+    checkOpResult(MagickScaleImage(wand, static_cast<size_t>(width), static_cast<size_t>(height)), "error scaling image", xsink);
 }
 
 void QoreMagickImage::thumbnail(int64 width, int64 height, ExceptionSink* xsink) {
     QoreAutoRWWriteLocker al(rwlock);
-    if (MagickThumbnailImage(wand, static_cast<size_t>(width), static_cast<size_t>(height)) == MagickFalse) {
-        checkMagickError(wand, "error creating thumbnail", xsink);
-    }
+    checkOpResult(MagickThumbnailImage(wand, static_cast<size_t>(width), static_cast<size_t>(height)), "error creating thumbnail", xsink);
 }
 
 void QoreMagickImage::adaptiveResize(int64 width, int64 height, ExceptionSink* xsink) {
     QoreAutoRWWriteLocker al(rwlock);
-    if (MagickAdaptiveResizeImage(wand, static_cast<size_t>(width), static_cast<size_t>(height)) == MagickFalse) {
-        checkMagickError(wand, "error adaptive resizing image", xsink);
-    }
+    checkOpResult(MagickAdaptiveResizeImage(wand, static_cast<size_t>(width), static_cast<size_t>(height)), "error adaptive resizing image", xsink);
 }
 
 void QoreMagickImage::sample(int64 width, int64 height, ExceptionSink* xsink) {
     QoreAutoRWWriteLocker al(rwlock);
-    if (MagickSampleImage(wand, static_cast<size_t>(width), static_cast<size_t>(height)) == MagickFalse) {
-        checkMagickError(wand, "error sampling image", xsink);
-    }
+    checkOpResult(MagickSampleImage(wand, static_cast<size_t>(width), static_cast<size_t>(height)), "error sampling image", xsink);
 }
 
 void QoreMagickImage::resample(double x_res, double y_res, const char* filter, ExceptionSink* xsink) {
@@ -896,66 +853,50 @@ void QoreMagickImage::resample(double x_res, double y_res, const char* filter, E
     if (*xsink) {
         return;
     }
-    if (MagickResampleImage(wand, x_res, y_res, ft) == MagickFalse) {
-        checkMagickError(wand, "error resampling image", xsink);
-    }
+    checkOpResult(MagickResampleImage(wand, x_res, y_res, ft), "error resampling image", xsink);
 }
 
 void QoreMagickImage::liquidRescale(int64 width, int64 height, double delta_x, double rigidity,
                                     ExceptionSink* xsink) {
     QoreAutoRWWriteLocker al(rwlock);
-    if (MagickLiquidRescaleImage(wand, static_cast<size_t>(width), static_cast<size_t>(height),
-                                 delta_x, rigidity) == MagickFalse) {
-        checkMagickError(wand, "error liquid rescaling image", xsink);
-    }
+    checkOpResult(MagickLiquidRescaleImage(wand, static_cast<size_t>(width), static_cast<size_t>(height),
+                                 delta_x, rigidity), "error liquid rescaling image", xsink);
 }
 
 // --- Crop ---
 
 void QoreMagickImage::crop(int64 width, int64 height, int64 x, int64 y, ExceptionSink* xsink) {
     QoreAutoRWWriteLocker al(rwlock);
-    if (MagickCropImage(wand, static_cast<size_t>(width), static_cast<size_t>(height),
-                        static_cast<ssize_t>(x), static_cast<ssize_t>(y)) == MagickFalse) {
-        checkMagickError(wand, "error cropping image", xsink);
-    }
+    checkOpResult(MagickCropImage(wand, static_cast<size_t>(width), static_cast<size_t>(height),
+                        static_cast<ssize_t>(x), static_cast<ssize_t>(y)), "error cropping image", xsink);
 }
 
 void QoreMagickImage::trim(double fuzz, ExceptionSink* xsink) {
     QoreAutoRWWriteLocker al(rwlock);
-    if (MagickTrimImage(wand, fuzz) == MagickFalse) {
-        checkMagickError(wand, "error trimming image", xsink);
-    }
+    checkOpResult(MagickTrimImage(wand, fuzz), "error trimming image", xsink);
 }
 
 void QoreMagickImage::extent(int64 width, int64 height, int64 x, int64 y, ExceptionSink* xsink) {
     QoreAutoRWWriteLocker al(rwlock);
-    if (MagickExtentImage(wand, static_cast<size_t>(width), static_cast<size_t>(height),
-                          static_cast<ssize_t>(x), static_cast<ssize_t>(y)) == MagickFalse) {
-        checkMagickError(wand, "error extending image", xsink);
-    }
+    checkOpResult(MagickExtentImage(wand, static_cast<size_t>(width), static_cast<size_t>(height),
+                          static_cast<ssize_t>(x), static_cast<ssize_t>(y)), "error extending image", xsink);
 }
 
 void QoreMagickImage::chop(int64 width, int64 height, int64 x, int64 y, ExceptionSink* xsink) {
     QoreAutoRWWriteLocker al(rwlock);
-    if (MagickChopImage(wand, static_cast<size_t>(width), static_cast<size_t>(height),
-                        static_cast<ssize_t>(x), static_cast<ssize_t>(y)) == MagickFalse) {
-        checkMagickError(wand, "error chopping image", xsink);
-    }
+    checkOpResult(MagickChopImage(wand, static_cast<size_t>(width), static_cast<size_t>(height),
+                        static_cast<ssize_t>(x), static_cast<ssize_t>(y)), "error chopping image", xsink);
 }
 
 void QoreMagickImage::shave(int64 columns, int64 rows, ExceptionSink* xsink) {
     QoreAutoRWWriteLocker al(rwlock);
-    if (MagickShaveImage(wand, static_cast<size_t>(columns), static_cast<size_t>(rows)) == MagickFalse) {
-        checkMagickError(wand, "error shaving image", xsink);
-    }
+    checkOpResult(MagickShaveImage(wand, static_cast<size_t>(columns), static_cast<size_t>(rows)), "error shaving image", xsink);
 }
 
 void QoreMagickImage::splice(int64 width, int64 height, int64 x, int64 y, ExceptionSink* xsink) {
     QoreAutoRWWriteLocker al(rwlock);
-    if (MagickSpliceImage(wand, static_cast<size_t>(width), static_cast<size_t>(height),
-                          static_cast<ssize_t>(x), static_cast<ssize_t>(y)) == MagickFalse) {
-        checkMagickError(wand, "error splicing image", xsink);
-    }
+    checkOpResult(MagickSpliceImage(wand, static_cast<size_t>(width), static_cast<size_t>(height),
+                          static_cast<ssize_t>(x), static_cast<ssize_t>(y)), "error splicing image", xsink);
 }
 
 // --- Transform ---
@@ -963,229 +904,167 @@ void QoreMagickImage::splice(int64 width, int64 height, int64 x, int64 y, Except
 void QoreMagickImage::rotate(double degrees, const char* background, ExceptionSink* xsink) {
     QoreAutoRWWriteLocker al(rwlock);
     PixelWandHelper pw(background);
-    if (MagickRotateImage(wand, pw, degrees) == MagickFalse) {
-        checkMagickError(wand, "error rotating image", xsink);
-    }
+    checkOpResult(MagickRotateImage(wand, pw, degrees), "error rotating image", xsink);
 }
 
 void QoreMagickImage::flip(ExceptionSink* xsink) {
     QoreAutoRWWriteLocker al(rwlock);
-    if (MagickFlipImage(wand) == MagickFalse) {
-        checkMagickError(wand, "error flipping image", xsink);
-    }
+    checkOpResult(MagickFlipImage(wand), "error flipping image", xsink);
 }
 
 void QoreMagickImage::flop(ExceptionSink* xsink) {
     QoreAutoRWWriteLocker al(rwlock);
-    if (MagickFlopImage(wand) == MagickFalse) {
-        checkMagickError(wand, "error flopping image", xsink);
-    }
+    checkOpResult(MagickFlopImage(wand), "error flopping image", xsink);
 }
 
 void QoreMagickImage::transpose(ExceptionSink* xsink) {
     QoreAutoRWWriteLocker al(rwlock);
-    if (MagickTransposeImage(wand) == MagickFalse) {
-        checkMagickError(wand, "error transposing image", xsink);
-    }
+    checkOpResult(MagickTransposeImage(wand), "error transposing image", xsink);
 }
 
 void QoreMagickImage::transverse(ExceptionSink* xsink) {
     QoreAutoRWWriteLocker al(rwlock);
-    if (MagickTransverseImage(wand) == MagickFalse) {
-        checkMagickError(wand, "error transversing image", xsink);
-    }
+    checkOpResult(MagickTransverseImage(wand), "error transversing image", xsink);
 }
 
 void QoreMagickImage::shear(double x, double y, const char* background, ExceptionSink* xsink) {
     QoreAutoRWWriteLocker al(rwlock);
     PixelWandHelper pw(background);
-    if (MagickShearImage(wand, pw, x, y) == MagickFalse) {
-        checkMagickError(wand, "error shearing image", xsink);
-    }
+    checkOpResult(MagickShearImage(wand, pw, x, y), "error shearing image", xsink);
 }
 
 void QoreMagickImage::deskew(double threshold, ExceptionSink* xsink) {
     QoreAutoRWWriteLocker al(rwlock);
-    if (MagickDeskewImage(wand, threshold) == MagickFalse) {
-        checkMagickError(wand, "error deskewing image", xsink);
-    }
+    checkOpResult(MagickDeskewImage(wand, threshold), "error deskewing image", xsink);
 }
 
 void QoreMagickImage::autoOrient(ExceptionSink* xsink) {
     QoreAutoRWWriteLocker al(rwlock);
-    if (MagickAutoOrientImage(wand) == MagickFalse) {
-        checkMagickError(wand, "error auto-orienting image", xsink);
-    }
+    checkOpResult(MagickAutoOrientImage(wand), "error auto-orienting image", xsink);
 }
 
 // --- Blur/Sharpen ---
 
 void QoreMagickImage::blur(double radius, double sigma, ExceptionSink* xsink) {
     QoreAutoRWWriteLocker al(rwlock);
-    if (MagickBlurImage(wand, radius, sigma) == MagickFalse) {
-        checkMagickError(wand, "error blurring image", xsink);
-    }
+    checkOpResult(MagickBlurImage(wand, radius, sigma), "error blurring image", xsink);
 }
 
 void QoreMagickImage::gaussianBlur(double radius, double sigma, ExceptionSink* xsink) {
     QoreAutoRWWriteLocker al(rwlock);
-    if (MagickGaussianBlurImage(wand, radius, sigma) == MagickFalse) {
-        checkMagickError(wand, "error gaussian blurring image", xsink);
-    }
+    checkOpResult(MagickGaussianBlurImage(wand, radius, sigma), "error gaussian blurring image", xsink);
 }
 
 void QoreMagickImage::adaptiveBlur(double radius, double sigma, ExceptionSink* xsink) {
     QoreAutoRWWriteLocker al(rwlock);
-    if (MagickAdaptiveBlurImage(wand, radius, sigma) == MagickFalse) {
-        checkMagickError(wand, "error adaptive blurring image", xsink);
-    }
+    checkOpResult(MagickAdaptiveBlurImage(wand, radius, sigma), "error adaptive blurring image", xsink);
 }
 
 void QoreMagickImage::sharpen(double radius, double sigma, ExceptionSink* xsink) {
     QoreAutoRWWriteLocker al(rwlock);
-    if (MagickSharpenImage(wand, radius, sigma) == MagickFalse) {
-        checkMagickError(wand, "error sharpening image", xsink);
-    }
+    checkOpResult(MagickSharpenImage(wand, radius, sigma), "error sharpening image", xsink);
 }
 
 void QoreMagickImage::adaptiveSharpen(double radius, double sigma, ExceptionSink* xsink) {
     QoreAutoRWWriteLocker al(rwlock);
-    if (MagickAdaptiveSharpenImage(wand, radius, sigma) == MagickFalse) {
-        checkMagickError(wand, "error adaptive sharpening image", xsink);
-    }
+    checkOpResult(MagickAdaptiveSharpenImage(wand, radius, sigma), "error adaptive sharpening image", xsink);
 }
 
 void QoreMagickImage::unsharpMask(double radius, double sigma, double gain, double threshold,
                                   ExceptionSink* xsink) {
     QoreAutoRWWriteLocker al(rwlock);
-    if (MagickUnsharpMaskImage(wand, radius, sigma, gain, threshold) == MagickFalse) {
-        checkMagickError(wand, "error unsharp masking image", xsink);
-    }
+    checkOpResult(MagickUnsharpMaskImage(wand, radius, sigma, gain, threshold), "error unsharp masking image", xsink);
 }
 
 void QoreMagickImage::motionBlur(double radius, double sigma, double angle, ExceptionSink* xsink) {
     QoreAutoRWWriteLocker al(rwlock);
-    if (MagickMotionBlurImage(wand, radius, sigma, angle) == MagickFalse) {
-        checkMagickError(wand, "error motion blurring image", xsink);
-    }
+    checkOpResult(MagickMotionBlurImage(wand, radius, sigma, angle), "error motion blurring image", xsink);
 }
 
 void QoreMagickImage::selectiveBlur(double radius, double sigma, double threshold,
                                     ExceptionSink* xsink) {
     QoreAutoRWWriteLocker al(rwlock);
-    if (MagickSelectiveBlurImage(wand, radius, sigma, threshold) == MagickFalse) {
-        checkMagickError(wand, "error selective blurring image", xsink);
-    }
+    checkOpResult(MagickSelectiveBlurImage(wand, radius, sigma, threshold), "error selective blurring image", xsink);
 }
 
 void QoreMagickImage::rotationalBlur(double angle, ExceptionSink* xsink) {
     QoreAutoRWWriteLocker al(rwlock);
-    if (MagickRotationalBlurImage(wand, angle) == MagickFalse) {
-        checkMagickError(wand, "error rotational blurring image", xsink);
-    }
+    checkOpResult(MagickRotationalBlurImage(wand, angle), "error rotational blurring image", xsink);
 }
 
 // --- Color ---
 
 void QoreMagickImage::brightnessContrast(double brightness, double contrast, ExceptionSink* xsink) {
     QoreAutoRWWriteLocker al(rwlock);
-    if (MagickBrightnessContrastImage(wand, brightness, contrast) == MagickFalse) {
-        checkMagickError(wand, "error adjusting brightness/contrast", xsink);
-    }
+    checkOpResult(MagickBrightnessContrastImage(wand, brightness, contrast), "error adjusting brightness/contrast", xsink);
 }
 
 void QoreMagickImage::gamma(double value, ExceptionSink* xsink) {
     QoreAutoRWWriteLocker al(rwlock);
-    if (MagickGammaImage(wand, value) == MagickFalse) {
-        checkMagickError(wand, "error adjusting gamma", xsink);
-    }
+    checkOpResult(MagickGammaImage(wand, value), "error adjusting gamma", xsink);
 }
 
 void QoreMagickImage::level(double black, double gamma_val, double white, ExceptionSink* xsink) {
     QoreAutoRWWriteLocker al(rwlock);
-    if (MagickLevelImage(wand, black, gamma_val, white) == MagickFalse) {
-        checkMagickError(wand, "error adjusting levels", xsink);
-    }
+    checkOpResult(MagickLevelImage(wand, black, gamma_val, white), "error adjusting levels", xsink);
 }
 
 void QoreMagickImage::modulate(double brightness, double saturation, double hue,
                                ExceptionSink* xsink) {
     QoreAutoRWWriteLocker al(rwlock);
-    if (MagickModulateImage(wand, brightness, saturation, hue) == MagickFalse) {
-        checkMagickError(wand, "error modulating image", xsink);
-    }
+    checkOpResult(MagickModulateImage(wand, brightness, saturation, hue), "error modulating image", xsink);
 }
 
 void QoreMagickImage::negate(bool gray_only, ExceptionSink* xsink) {
     QoreAutoRWWriteLocker al(rwlock);
-    if (MagickNegateImage(wand, gray_only ? MagickTrue : MagickFalse) == MagickFalse) {
-        checkMagickError(wand, "error negating image", xsink);
-    }
+    checkOpResult(MagickNegateImage(wand, gray_only ? MagickTrue : MagickFalse), "error negating image", xsink);
 }
 
 void QoreMagickImage::normalize(ExceptionSink* xsink) {
     QoreAutoRWWriteLocker al(rwlock);
-    if (MagickNormalizeImage(wand) == MagickFalse) {
-        checkMagickError(wand, "error normalizing image", xsink);
-    }
+    checkOpResult(MagickNormalizeImage(wand), "error normalizing image", xsink);
 }
 
 void QoreMagickImage::equalize(ExceptionSink* xsink) {
     QoreAutoRWWriteLocker al(rwlock);
-    if (MagickEqualizeImage(wand) == MagickFalse) {
-        checkMagickError(wand, "error equalizing image", xsink);
-    }
+    checkOpResult(MagickEqualizeImage(wand), "error equalizing image", xsink);
 }
 
 void QoreMagickImage::autoGamma(ExceptionSink* xsink) {
     QoreAutoRWWriteLocker al(rwlock);
-    if (MagickAutoGammaImage(wand) == MagickFalse) {
-        checkMagickError(wand, "error auto gamma", xsink);
-    }
+    checkOpResult(MagickAutoGammaImage(wand), "error auto gamma", xsink);
 }
 
 void QoreMagickImage::autoLevel(ExceptionSink* xsink) {
     QoreAutoRWWriteLocker al(rwlock);
-    if (MagickAutoLevelImage(wand) == MagickFalse) {
-        checkMagickError(wand, "error auto level", xsink);
-    }
+    checkOpResult(MagickAutoLevelImage(wand), "error auto level", xsink);
 }
 
 void QoreMagickImage::sigmoidalContrast(bool sharpen_flag, double strength, double midpoint,
                                         ExceptionSink* xsink) {
     QoreAutoRWWriteLocker al(rwlock);
-    if (MagickSigmoidalContrastImage(wand, sharpen_flag ? MagickTrue : MagickFalse,
-                                     strength, midpoint) == MagickFalse) {
-        checkMagickError(wand, "error adjusting sigmoidal contrast", xsink);
-    }
+    checkOpResult(MagickSigmoidalContrastImage(wand, sharpen_flag ? MagickTrue : MagickFalse,
+                                     strength, midpoint), "error adjusting sigmoidal contrast", xsink);
 }
 
 void QoreMagickImage::contrastStretch(double black, double white, ExceptionSink* xsink) {
     QoreAutoRWWriteLocker al(rwlock);
-    if (MagickContrastStretchImage(wand, black, white) == MagickFalse) {
-        checkMagickError(wand, "error stretching contrast", xsink);
-    }
+    checkOpResult(MagickContrastStretchImage(wand, black, white), "error stretching contrast", xsink);
 }
 
 void QoreMagickImage::linearStretch(double black, double white, ExceptionSink* xsink) {
     QoreAutoRWWriteLocker al(rwlock);
-    if (MagickLinearStretchImage(wand, black, white) == MagickFalse) {
-        checkMagickError(wand, "error linear stretching", xsink);
-    }
+    checkOpResult(MagickLinearStretchImage(wand, black, white), "error linear stretching", xsink);
 }
 
 void QoreMagickImage::enhance(ExceptionSink* xsink) {
     QoreAutoRWWriteLocker al(rwlock);
-    if (MagickEnhanceImage(wand) == MagickFalse) {
-        checkMagickError(wand, "error enhancing image", xsink);
-    }
+    checkOpResult(MagickEnhanceImage(wand), "error enhancing image", xsink);
 }
 
 void QoreMagickImage::whiteBalance(ExceptionSink* xsink) {
     QoreAutoRWWriteLocker al(rwlock);
-    if (MagickWhiteBalanceImage(wand) == MagickFalse) {
-        checkMagickError(wand, "error white balancing image", xsink);
-    }
+    checkOpResult(MagickWhiteBalanceImage(wand), "error white balancing image", xsink);
 }
 
 void QoreMagickImage::transformColorspace(const char* cs, ExceptionSink* xsink) {
@@ -1194,127 +1073,93 @@ void QoreMagickImage::transformColorspace(const char* cs, ExceptionSink* xsink) 
     if (*xsink) {
         return;
     }
-    if (MagickTransformImageColorspace(wand, cst) == MagickFalse) {
-        checkMagickError(wand, "error transforming colorspace", xsink);
-    }
+    checkOpResult(MagickTransformImageColorspace(wand, cst), "error transforming colorspace", xsink);
 }
 
 // --- Effects ---
 
 void QoreMagickImage::charcoal(double radius, double sigma, ExceptionSink* xsink) {
     QoreAutoRWWriteLocker al(rwlock);
-    if (MagickCharcoalImage(wand, radius, sigma) == MagickFalse) {
-        checkMagickError(wand, "error applying charcoal effect", xsink);
-    }
+    checkOpResult(MagickCharcoalImage(wand, radius, sigma), "error applying charcoal effect", xsink);
 }
 
 void QoreMagickImage::edge(double radius, ExceptionSink* xsink) {
     QoreAutoRWWriteLocker al(rwlock);
-    if (MagickEdgeImage(wand, radius) == MagickFalse) {
-        checkMagickError(wand, "error applying edge effect", xsink);
-    }
+    checkOpResult(MagickEdgeImage(wand, radius), "error applying edge effect", xsink);
 }
 
 void QoreMagickImage::emboss(double radius, double sigma, ExceptionSink* xsink) {
     QoreAutoRWWriteLocker al(rwlock);
-    if (MagickEmbossImage(wand, radius, sigma) == MagickFalse) {
-        checkMagickError(wand, "error applying emboss effect", xsink);
-    }
+    checkOpResult(MagickEmbossImage(wand, radius, sigma), "error applying emboss effect", xsink);
 }
 
 void QoreMagickImage::oilPaint(double radius, double sigma, ExceptionSink* xsink) {
     QoreAutoRWWriteLocker al(rwlock);
-    if (MagickOilPaintImage(wand, radius, sigma) == MagickFalse) {
-        checkMagickError(wand, "error applying oil paint effect", xsink);
-    }
+    checkOpResult(MagickOilPaintImage(wand, radius, sigma), "error applying oil paint effect", xsink);
 }
 
 void QoreMagickImage::sketch(double radius, double sigma, double angle, ExceptionSink* xsink) {
     QoreAutoRWWriteLocker al(rwlock);
-    if (MagickSketchImage(wand, radius, sigma, angle) == MagickFalse) {
-        checkMagickError(wand, "error applying sketch effect", xsink);
-    }
+    checkOpResult(MagickSketchImage(wand, radius, sigma, angle), "error applying sketch effect", xsink);
 }
 
 void QoreMagickImage::solarize(double threshold, ExceptionSink* xsink) {
     QoreAutoRWWriteLocker al(rwlock);
-    if (MagickSolarizeImage(wand, threshold) == MagickFalse) {
-        checkMagickError(wand, "error solarizing image", xsink);
-    }
+    checkOpResult(MagickSolarizeImage(wand, threshold), "error solarizing image", xsink);
 }
 
 void QoreMagickImage::sepiaTone(double threshold, ExceptionSink* xsink) {
     QoreAutoRWWriteLocker al(rwlock);
-    if (MagickSepiaToneImage(wand, threshold) == MagickFalse) {
-        checkMagickError(wand, "error applying sepia tone", xsink);
-    }
+    checkOpResult(MagickSepiaToneImage(wand, threshold), "error applying sepia tone", xsink);
 }
 
 void QoreMagickImage::vignette(double radius, double sigma, int64 x, int64 y,
                                ExceptionSink* xsink) {
     QoreAutoRWWriteLocker al(rwlock);
-    if (MagickVignetteImage(wand, radius, sigma, static_cast<ssize_t>(x),
-                            static_cast<ssize_t>(y)) == MagickFalse) {
-        checkMagickError(wand, "error applying vignette", xsink);
-    }
+    checkOpResult(MagickVignetteImage(wand, radius, sigma, static_cast<ssize_t>(x),
+                            static_cast<ssize_t>(y)), "error applying vignette", xsink);
 }
 
 void QoreMagickImage::shadow(double alpha, double sigma, int64 x, int64 y, ExceptionSink* xsink) {
     QoreAutoRWWriteLocker al(rwlock);
-    if (MagickShadowImage(wand, alpha, sigma, static_cast<ssize_t>(x),
-                          static_cast<ssize_t>(y)) == MagickFalse) {
-        checkMagickError(wand, "error applying shadow", xsink);
-    }
+    checkOpResult(MagickShadowImage(wand, alpha, sigma, static_cast<ssize_t>(x),
+                          static_cast<ssize_t>(y)), "error applying shadow", xsink);
 }
 
 void QoreMagickImage::shade(bool gray, double azimuth, double elevation, ExceptionSink* xsink) {
     QoreAutoRWWriteLocker al(rwlock);
-    if (MagickShadeImage(wand, gray ? MagickTrue : MagickFalse, azimuth, elevation) == MagickFalse) {
-        checkMagickError(wand, "error applying shade", xsink);
-    }
+    checkOpResult(MagickShadeImage(wand, gray ? MagickTrue : MagickFalse, azimuth, elevation), "error applying shade", xsink);
 }
 
 void QoreMagickImage::wave(double amplitude, double wavelength, ExceptionSink* xsink) {
     QoreAutoRWWriteLocker al(rwlock);
-    if (MagickWaveImage(wand, amplitude, wavelength, BilinearInterpolatePixel) == MagickFalse) {
-        checkMagickError(wand, "error applying wave", xsink);
-    }
+    checkOpResult(MagickWaveImage(wand, amplitude, wavelength, BilinearInterpolatePixel), "error applying wave", xsink);
 }
 
 void QoreMagickImage::swirl(double degrees, ExceptionSink* xsink) {
     QoreAutoRWWriteLocker al(rwlock);
-    if (MagickSwirlImage(wand, degrees, BilinearInterpolatePixel) == MagickFalse) {
-        checkMagickError(wand, "error applying swirl", xsink);
-    }
+    checkOpResult(MagickSwirlImage(wand, degrees, BilinearInterpolatePixel), "error applying swirl", xsink);
 }
 
 void QoreMagickImage::implode(double amount, ExceptionSink* xsink) {
     QoreAutoRWWriteLocker al(rwlock);
-    if (MagickImplodeImage(wand, amount, BilinearInterpolatePixel) == MagickFalse) {
-        checkMagickError(wand, "error applying implode", xsink);
-    }
+    checkOpResult(MagickImplodeImage(wand, amount, BilinearInterpolatePixel), "error applying implode", xsink);
 }
 
 void QoreMagickImage::despeckle(ExceptionSink* xsink) {
     QoreAutoRWWriteLocker al(rwlock);
-    if (MagickDespeckleImage(wand) == MagickFalse) {
-        checkMagickError(wand, "error despeckling image", xsink);
-    }
+    checkOpResult(MagickDespeckleImage(wand), "error despeckling image", xsink);
 }
 
 void QoreMagickImage::posterize(int64 levels, bool dither, ExceptionSink* xsink) {
     QoreAutoRWWriteLocker al(rwlock);
-    if (MagickPosterizeImage(wand, static_cast<size_t>(levels),
-                             dither ? RiemersmaDitherMethod : NoDitherMethod) == MagickFalse) {
-        checkMagickError(wand, "error posterizing image", xsink);
-    }
+    checkOpResult(MagickPosterizeImage(wand, static_cast<size_t>(levels),
+                             dither ? RiemersmaDitherMethod : NoDitherMethod), "error posterizing image", xsink);
 }
 
 void QoreMagickImage::threshold(double value, ExceptionSink* xsink) {
     QoreAutoRWWriteLocker al(rwlock);
-    if (MagickThresholdImage(wand, value) == MagickFalse) {
-        checkMagickError(wand, "error thresholding image", xsink);
-    }
+    checkOpResult(MagickThresholdImage(wand, value), "error thresholding image", xsink);
 }
 
 void QoreMagickImage::addNoise(const char* noise_type, double attenuate, ExceptionSink* xsink) {
@@ -1323,38 +1168,28 @@ void QoreMagickImage::addNoise(const char* noise_type, double attenuate, Excepti
     if (*xsink) {
         return;
     }
-    if (MagickAddNoiseImage(wand, nt, attenuate) == MagickFalse) {
-        checkMagickError(wand, "error adding noise", xsink);
-    }
+    checkOpResult(MagickAddNoiseImage(wand, nt, attenuate), "error adding noise", xsink);
 }
 
 void QoreMagickImage::blueShift(double factor, ExceptionSink* xsink) {
     QoreAutoRWWriteLocker al(rwlock);
-    if (MagickBlueShiftImage(wand, factor) == MagickFalse) {
-        checkMagickError(wand, "error blue shifting image", xsink);
-    }
+    checkOpResult(MagickBlueShiftImage(wand, factor), "error blue shifting image", xsink);
 }
 
 void QoreMagickImage::reduceNoise(double radius, ExceptionSink* xsink) {
     QoreAutoRWWriteLocker al(rwlock);
 #ifdef HAVE_MAGICK_REDUCE_NOISE_IMAGE
-    if (MagickReduceNoiseImage(wand, radius) == MagickFalse) {
-        checkMagickError(wand, "error reducing noise", xsink);
-    }
+    checkOpResult(MagickReduceNoiseImage(wand, radius), "error reducing noise", xsink);
 #else
     // MagickReduceNoiseImage was removed in ImageMagick 7.1+; use MagickStatisticImage instead
-    if (MagickStatisticImage(wand, NonpeakStatistic, static_cast<size_t>(radius),
-                             static_cast<size_t>(radius)) == MagickFalse) {
-        checkMagickError(wand, "error reducing noise", xsink);
-    }
+    checkOpResult(MagickStatisticImage(wand, NonpeakStatistic, static_cast<size_t>(radius),
+                             static_cast<size_t>(radius)), "error reducing noise", xsink);
 #endif
 }
 
 void QoreMagickImage::waveletDenoise(double threshold, double softness, ExceptionSink* xsink) {
     QoreAutoRWWriteLocker al(rwlock);
-    if (MagickWaveletDenoiseImage(wand, threshold, softness) == MagickFalse) {
-        checkMagickError(wand, "error wavelet denoising", xsink);
-    }
+    checkOpResult(MagickWaveletDenoiseImage(wand, threshold, softness), "error wavelet denoising", xsink);
 }
 
 // --- Composite ---
@@ -1366,10 +1201,8 @@ void QoreMagickImage::composite(QoreMagickImage* source, const char* op, int64 x
     if (*xsink) {
         return;
     }
-    if (MagickCompositeImage(wand, source->getWand(), cop, MagickTrue,
-                             static_cast<ssize_t>(x), static_cast<ssize_t>(y)) == MagickFalse) {
-        checkMagickError(wand, "error compositing image", xsink);
-    }
+    checkOpResult(MagickCompositeImage(wand, source->getWand(), cop, MagickTrue,
+                             static_cast<ssize_t>(x), static_cast<ssize_t>(y)), "error compositing image", xsink);
 }
 
 void QoreMagickImage::compositeGravity(QoreMagickImage* source, const char* op,
@@ -1383,9 +1216,7 @@ void QoreMagickImage::compositeGravity(QoreMagickImage* source, const char* op,
     if (*xsink) {
         return;
     }
-    if (MagickCompositeImageGravity(wand, source->getWand(), cop, gt) == MagickFalse) {
-        checkMagickError(wand, "error compositing image with gravity", xsink);
-    }
+    checkOpResult(MagickCompositeImageGravity(wand, source->getWand(), cop, gt), "error compositing image with gravity", xsink);
 }
 
 // --- Drawing ---
@@ -1414,9 +1245,7 @@ void QoreMagickImage::annotate(const char* text, double x, double y, double angl
         PixelWandHelper pw(stroke_color);
         DrawSetStrokeColor(dw, pw);
     }
-    if (MagickAnnotateImage(wand, dw, x, y, angle, text) == MagickFalse) {
-        checkMagickError(wand, "error annotating image", xsink);
-    }
+    checkOpResult(MagickAnnotateImage(wand, dw, x, y, angle, text), "error annotating image", xsink);
     DestroyDrawingWand(dw);
 }
 
@@ -1443,29 +1272,23 @@ void QoreMagickImage::draw(DrawingWand* dw, ExceptionSink* xsink) {
         }
     }
     QoreAutoRWWriteLocker al(rwlock);
-    if (MagickDrawImage(wand, dw) == MagickFalse) {
-        checkMagickError(wand, "error drawing on image", xsink);
-    }
+    checkOpResult(MagickDrawImage(wand, dw), "error drawing on image", xsink);
 }
 
 void QoreMagickImage::border(const char* color, int64 width, int64 height, ExceptionSink* xsink) {
     QoreAutoRWWriteLocker al(rwlock);
     PixelWandHelper pw(color);
-    if (MagickBorderImage(wand, pw, static_cast<size_t>(width), static_cast<size_t>(height),
-                          OverCompositeOp) == MagickFalse) {
-        checkMagickError(wand, "error adding border", xsink);
-    }
+    checkOpResult(MagickBorderImage(wand, pw, static_cast<size_t>(width), static_cast<size_t>(height),
+                          OverCompositeOp), "error adding border", xsink);
 }
 
 void QoreMagickImage::frame(const char* color, int64 width, int64 height, int64 inner_bevel,
                             int64 outer_bevel, ExceptionSink* xsink) {
     QoreAutoRWWriteLocker al(rwlock);
     PixelWandHelper pw(color);
-    if (MagickFrameImage(wand, pw, static_cast<size_t>(width), static_cast<size_t>(height),
+    checkOpResult(MagickFrameImage(wand, pw, static_cast<size_t>(width), static_cast<size_t>(height),
                          static_cast<ssize_t>(inner_bevel), static_cast<ssize_t>(outer_bevel),
-                         OverCompositeOp) == MagickFalse) {
-        checkMagickError(wand, "error adding frame", xsink);
-    }
+                         OverCompositeOp), "error adding frame", xsink);
 }
 
 // --- Multi-image ---
@@ -1492,9 +1315,7 @@ bool QoreMagickImage::previousImage(ExceptionSink* xsink) {
 
 void QoreMagickImage::setIteratorIndex(int64 index, ExceptionSink* xsink) {
     QoreAutoRWWriteLocker al(rwlock);
-    if (MagickSetIteratorIndex(wand, static_cast<ssize_t>(index)) == MagickFalse) {
-        checkMagickError(wand, "error setting iterator index", xsink);
-    }
+    checkOpResult(MagickSetIteratorIndex(wand, static_cast<ssize_t>(index)), "error setting iterator index", xsink);
 }
 
 int64 QoreMagickImage::getIteratorIndex(ExceptionSink* xsink) {
@@ -1523,8 +1344,6 @@ QoreStringNode* QoreMagickImage::getPixelColor(int64 x, int64 y, ExceptionSink* 
 void QoreMagickImage::setPixelColor(int64 x, int64 y, const char* color, ExceptionSink* xsink) {
     QoreAutoRWWriteLocker al(rwlock);
     PixelWandHelper pw(color);
-    if (MagickSetImagePixelColor(wand, static_cast<ssize_t>(x), static_cast<ssize_t>(y),
-                                 pw) == MagickFalse) {
-        checkMagickError(wand, "error setting pixel color", xsink);
-    }
+    checkOpResult(MagickSetImagePixelColor(wand, static_cast<ssize_t>(x), static_cast<ssize_t>(y),
+                                 pw), "error setting pixel color", xsink);
 }

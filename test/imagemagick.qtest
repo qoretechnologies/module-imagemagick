@@ -64,6 +64,7 @@ public class ImageMagickTest inherits QUnit::Test {
         addTestCase("Static query method tests", \staticQueryTest());
         addTestCase("Progress monitor constructor tests (qore#9314)", \progressMonitorConstructorTest());
         addTestCase("Copy progress monitor rebind tests (qore#9314)", \copyProgressMonitorRebindTest());
+        addTestCase("Monitored operation stale interrupt flag tests (qore#9314)", \monitoredOpStaleInterruptTest());
 
         set_return_value(main());
     }
@@ -1916,6 +1917,81 @@ public class ImageMagickTest inherits QUnit::Test {
 ", "restricted-add-images-9314");
             *string err = p.callFunction("test_restricted_add_images", frame1, frame2);
             assertEq("PROGRAM-INTERRUPTED", err, "cancelled resize on frame adopted via restricted addImages() raises PROGRAM-INTERRUPTED");
+        }
+    }
+
+
+    # Regression test for qore#9314: every monitored operation (swirl, composite, colorspace, etc.)
+    # must consume and report the interrupted flag via checkInterrupted() so a cancelled operation
+    # raises PROGRAM-INTERRUPTED and never leaves a stale flag that breaks a later operation.
+    monitoredOpStaleInterruptTest() {
+        # Cancel swirl() on a worker thread, then verify a later resize() on the main thread succeeds
+        {
+            MagickImage img(64, 64, "orange");
+            Counter ready(1);
+            Counter gate(1);
+            Counter done(1);
+            *string err;
+            int tid = background sub () {
+                on_exit done.dec();
+                ready.dec();
+                try {
+                    gate.waitForZero();
+                } catch (hash<ExceptionInfo> ex) {
+                }
+                try {
+                    img.swirl(90.0);
+                } catch (hash<ExceptionInfo> ex) {
+                    err = ex.err;
+                }
+            }();
+            ready.waitForZero();
+            cancel_thread(tid);
+            gate.dec();
+            done.waitForZero();
+            assertEq("PROGRAM-INTERRUPTED", err, "cancelled swirl() raises PROGRAM-INTERRUPTED");
+
+            # A subsequent resize() on a non-cancelled thread must succeed (no stale interrupted flag)
+            img.resize(32, 32);
+            assertEq(32, img.width(), "resize() after cancelled swirl() succeeds without stale interrupt");
+        }
+
+        # Also check transformColorspace() and composite() consume the interrupt flag cleanly
+        {
+            MagickImage img(64, 64, "purple");
+            MagickImage overlay(16, 16, "white");
+            Counter ready(1);
+            Counter gate(1);
+            Counter done(1);
+            *string cs_err;
+            *string comp_err;
+            int tid = background sub () {
+                on_exit done.dec();
+                ready.dec();
+                try {
+                    gate.waitForZero();
+                } catch (hash<ExceptionInfo> ex) {
+                }
+                try {
+                    img.blur(0.0, 2.0);
+                } catch (hash<ExceptionInfo> ex) {
+                    cs_err = ex.err;
+                }
+                try {
+                    img.composite(overlay, "Over", 0, 0);
+                } catch (hash<ExceptionInfo> ex) {
+                    comp_err = ex.err;
+                }
+            }();
+            ready.waitForZero();
+            cancel_thread(tid);
+            gate.dec();
+            done.waitForZero();
+            assertEq("PROGRAM-INTERRUPTED", cs_err, "cancelled blur() raises PROGRAM-INTERRUPTED");
+            assertEq("PROGRAM-INTERRUPTED", comp_err, "cancelled composite() raises PROGRAM-INTERRUPTED");
+
+            img.resize(24, 24);
+            assertEq(24, img.width(), "resize() after cancelled blur/composite succeeds");
         }
     }
 

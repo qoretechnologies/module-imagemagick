@@ -61,6 +61,9 @@ public:
     */
     DLLLOCAL bool checkInterrupted(ExceptionSink* xsink);
 
+    //! Check the result of a MagickWand operation, consuming any pending interrupt flag on failure
+    DLLLOCAL bool checkOpResult(MagickBooleanType ok, const char* context, ExceptionSink* xsink);
+
     // --- I/O ---
     DLLLOCAL void readFile(const char* path, ExceptionSink* xsink);
     DLLLOCAL void readData(const BinaryNode* data, ExceptionSink* xsink);
