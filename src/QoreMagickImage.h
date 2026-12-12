@@ -221,6 +221,8 @@ private:
 
     //! Set up progress monitor for interruptible operations
     DLLLOCAL void setupProgressMonitor();
+    //! Rebind per-image progress monitors on all images currently in wand to this object
+    DLLLOCAL void rebindImageProgressMonitors();
 
     //! Adds the images that the given wand decoded to this image (module-imagemagick#13)
     /** @return 0 if the images were added, -1 if an exception was raised

@@ -28,9 +28,26 @@
 
 #include <climits>
 
+void QoreMagickImage::rebindImageProgressMonitors() {
+    if (!wand || MagickGetNumberImages(wand) == 0) {
+        return;
+    }
+    ssize_t saved_idx = MagickGetIteratorIndex(wand);
+    MagickResetIterator(wand);
+    while (MagickNextImage(wand) != MagickFalse) {
+        MagickSetImageProgressMonitor(wand, progressMonitor, this);
+    }
+    if (saved_idx >= 0) {
+        MagickSetIteratorIndex(wand, saved_idx);
+    } else {
+        MagickResetIterator(wand);
+    }
+}
+
 void QoreMagickImage::setupProgressMonitor() {
     if (wand) {
         MagickSetProgressMonitor(wand, progressMonitor, this);
+        rebindImageProgressMonitors();
     }
 }
 
@@ -193,6 +210,7 @@ int QoreMagickImage::addImages(MagickWand* pw, ExceptionSink* xsink) {
         }
         return -1;
     }
+    rebindImageProgressMonitors();
     return 0;
 }
 
@@ -418,6 +436,8 @@ void QoreMagickImage::readData(const BinaryNode* data, ExceptionSink* xsink) {
     QoreAutoRWWriteLocker al(rwlock);
     if (MagickAddImage(wand, pw.get()) == MagickFalse) {
         checkMagickError(wand, "error adding the images read from binary data", xsink);
+    } else {
+        rebindImageProgressMonitors();
     }
 }
 
@@ -834,7 +854,11 @@ void QoreMagickImage::resize(int64 width, int64 height, const char* filter, Exce
         return;
     }
     if (MagickResizeImage(wand, static_cast<size_t>(width), static_cast<size_t>(height), ft) == MagickFalse) {
-        checkMagickError(wand, "error resizing image", xsink);
+        if (!checkInterrupted(xsink)) {
+            checkMagickError(wand, "error resizing image", xsink);
+        }
+    } else {
+        checkInterrupted(xsink);
     }
 }
 

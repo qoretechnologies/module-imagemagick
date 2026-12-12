@@ -63,6 +63,7 @@ public class ImageMagickTest inherits QUnit::Test {
         addTestCase("Sandbox filesystem tests", \sandboxFilesystemTest());
         addTestCase("Static query method tests", \staticQueryTest());
         addTestCase("Progress monitor constructor tests (qore#9314)", \progressMonitorConstructorTest());
+        addTestCase("Copy progress monitor rebind tests (qore#9314)", \copyProgressMonitorRebindTest());
 
         set_return_value(main());
     }
@@ -1717,6 +1718,87 @@ public class ImageMagickTest inherits QUnit::Test {
         MagickImage from_data_fmt(png_data, "PNG");
         assertEq(12, from_data_fmt.width(), "constructor from binary data with format reads width");
         assertEq(10, from_data_fmt.height(), "constructor from binary data with format reads height");
+    }
+
+
+    # Regression test for qore#9314: copy() clones images via CloneMagickWand(), which preserves the
+    # source object's per-image progress_monitor client_data unless rebound to the new QoreMagickImage.
+    # Deterministic cancellation (no sleeps): cancel a worker thread while it waits on a Counter, catch
+    # the wait interruption, then call resize() on the cancelled thread so ImageMagick invokes
+    # progressMonitor() synchronously with qore_check_cancel() == true.
+    copyProgressMonitorRebindTest() {
+        # Case 1: copy multi-frame image, delete source, run resize on cancelled thread (UAF regression)
+        {
+            MagickImage src(64, 64, "red");
+            src.setFormat("PNG");
+            binary frame2 = new MagickImage(64, 64, "blue").toData("PNG");
+            src.readData(frame2);
+            src.setIteratorIndex(0);
+            assertEq(2, src.numberImages(), "source has 2 frames");
+            assertEq(0, src.iteratorIndex(), "source iterator at index 0");
+
+            MagickImage copy = src.copy();
+            assertEq(2, copy.numberImages(), "copy preserves frame count");
+            assertEq(0, copy.iteratorIndex(), "copy preserves iterator index");
+            delete src;
+
+            Counter ready(1);
+            Counter gate(1);
+            Counter done(1);
+            *string err;
+            int tid = background sub () {
+                on_exit done.dec();
+                ready.dec();
+                try {
+                    gate.waitForZero();
+                } catch (hash<ExceptionInfo> ex) {
+                    # Expected PROGRAM-INTERRUPTED; thread remains cancelled
+                }
+                try {
+                    copy.resize(32, 32);
+                } catch (hash<ExceptionInfo> ex) {
+                    err = ex.err;
+                }
+            }();
+            ready.waitForZero();
+            cancel_thread(tid);
+            gate.dec();
+            done.waitForZero();
+            assertEq("PROGRAM-INTERRUPTED", err, "cancelled resize on copy after source deletion raises PROGRAM-INTERRUPTED");
+        }
+
+        # Case 2: source stays alive; cancelling resize on copy must set copy's interrupted flag (not source's)
+        {
+            MagickImage src(64, 64, "green");
+            MagickImage copy = src.copy();
+
+            Counter ready(1);
+            Counter gate(1);
+            Counter done(1);
+            *string err;
+            int tid = background sub () {
+                on_exit done.dec();
+                ready.dec();
+                try {
+                    gate.waitForZero();
+                } catch (hash<ExceptionInfo> ex) {
+                    # Expected PROGRAM-INTERRUPTED; thread remains cancelled
+                }
+                try {
+                    copy.resize(32, 32);
+                } catch (hash<ExceptionInfo> ex) {
+                    err = ex.err;
+                }
+            }();
+            ready.waitForZero();
+            cancel_thread(tid);
+            gate.dec();
+            done.waitForZero();
+            assertEq("PROGRAM-INTERRUPTED", err, "cancelled resize on copy raises PROGRAM-INTERRUPTED (not IMAGEMAGICK-ERROR)");
+            # Source image must remain unaffected and usable
+            src.resize(32, 32);
+            assertEq(32, src.width(), "source remains usable after copy cancellation");
+        }
     }
 
 }
