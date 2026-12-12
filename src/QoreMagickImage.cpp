@@ -30,7 +30,7 @@
 
 void QoreMagickImage::setupProgressMonitor() {
     if (wand) {
-        MagickSetImageProgressMonitor(wand, progressMonitor, this);
+        MagickSetProgressMonitor(wand, progressMonitor, this);
     }
 }
 

@@ -62,6 +62,7 @@ public class ImageMagickTest inherits QUnit::Test {
         addTestCase("Corner case tests", \cornerCaseTest());
         addTestCase("Sandbox filesystem tests", \sandboxFilesystemTest());
         addTestCase("Static query method tests", \staticQueryTest());
+        addTestCase("Progress monitor constructor tests (qore#9314)", \progressMonitorConstructorTest());
 
         set_return_value(main());
     }
@@ -1688,4 +1689,34 @@ public class ImageMagickTest inherits QUnit::Test {
         list<string> jpFormats = MagickImage::queryFormats("JP*");
         assertEq(True, jpFormats.size() > 0, "queryFormats finds JP* formats");
     }
+
+    # Regression test for qore#9314: constructors install the progress monitor on a new empty MagickWand
+    # before reading image data; MagickSetImageProgressMonitor() raises "wand contains no images" on an
+    # empty wand and breaks subsequent reads on ImageMagick 7.1.2-36+.
+    progressMonitorConstructorTest() {
+        MagickImage src(12, 10, "navy");
+        src.setFormat("PNG");
+        binary png_data = src.toData("PNG");
+        assertTrue(png_data.size() > 0, "encoded PNG data is non-empty");
+
+        string in_path = testDir + "/qore9314_in.png";
+        string out_path = testDir + "/qore9314_out.png";
+        src.writeFile(in_path);
+        assertTrue(is_file(in_path), "input PNG file created");
+
+        MagickImage from_file(in_path);
+        assertEq(12, from_file.width(), "constructor from file path reads width");
+        assertEq(10, from_file.height(), "constructor from file path reads height");
+        from_file.writeFile(out_path);
+        assertTrue(is_file(out_path), "writeFile after file-path constructor succeeds");
+
+        MagickImage from_data(png_data);
+        assertEq(12, from_data.width(), "constructor from binary data reads width");
+        assertEq(10, from_data.height(), "constructor from binary data reads height");
+
+        MagickImage from_data_fmt(png_data, "PNG");
+        assertEq(12, from_data_fmt.width(), "constructor from binary data with format reads width");
+        assertEq(10, from_data_fmt.height(), "constructor from binary data with format reads height");
+    }
+
 }
