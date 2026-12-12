@@ -33,6 +33,12 @@ cmake -S .. -DCMAKE_BUILD_TYPE=debug -DCMAKE_INSTALL_PREFIX=${INSTALL_PREFIX}
 make -j${MAKE_JOBS}
 make install
 
+# Build documentation and run build/docs/uninstall checks (qore#9304)
+make -j${MAKE_JOBS} docs
+python3 -I "${MODULE_SRC_DIR}/test/test_check_dox_inputs.py" -v
+python3 -I "${MODULE_SRC_DIR}/test/test_docs.py" "${MODULE_SRC_DIR}/build" -v
+python3 -I "${MODULE_SRC_DIR}/test/test_uninstall.py" -v
+
 # Verify that source-owned provider presentation catalogs match this checkout.
 ${MODULE_SRC_DIR}/test/docker_test/check-i18n.sh
 
