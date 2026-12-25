@@ -326,6 +326,9 @@ MagickImage sub new_image() {
         # options that cannot be parsed
         assertEq("LOCATION-ERROR", getProgram("nofs", mode).callFunction("lent_request", getLeaf("info/get"),
             {"location": "file:///x{(1,2)}"}), "nofs lent location with invalid options " + mode);
+        # an option with a value that is not a literal
+        assertEq("PARSE-ERROR", getProgram("nofs", mode).callFunction("lent_request", getLeaf("info/get"),
+            {"location": "file:///x{encoding=(%EVAL=1+2)}"}), "nofs lent location without a literal value " + mode);
     }
 
     #! the public helper methods of ImageMagickImageActionBase and the font methods refuse the paths of restricted
