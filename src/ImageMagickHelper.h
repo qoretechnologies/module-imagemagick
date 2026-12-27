@@ -29,9 +29,70 @@
 
 #include "imagemagick-module.h"
 
+#include <atomic>
 #include <memory>
 #include <string>
 #include <vector>
+
+//! The time limit for one call that decodes, processes or encodes images in milliseconds
+/** This is the default
+*/
+#define IM_DEFAULT_TIME_LIMIT 120000
+
+//! Sets the module's limits for the whole process; called once when the module is initialized
+/** A limit is only ever lowered: one that is lower already (from the security policy) stays, and so does one that is set
+    in the environment (\c MAGICK_MEMORY_LIMIT etc)
+*/
+DLLLOCAL void setResourceLimits();
+
+//! Returns the time limit for one call in milliseconds
+DLLLOCAL int64 getTimeLimit();
+
+//! Sets the time limit for one call in milliseconds for the whole process; a lower one of the security policy stays
+DLLLOCAL void setTimeLimit(int64 ms);
+
+//! Watches the calls of a wand: it is the progress monitor of the wand and its images
+/** ImageMagick calls the monitor while it works, also in threads of its own; the call is stopped when the calling
+    code is cancelled or the time limit for one call is reached.
+
+    ImageMagick's own time limit counts from the creation of an image, also for calls on it that come later, so it does
+    not fit images that are kept.
+*/
+class ImageMonitor {
+public:
+    //! Starts a call: the time counts from here
+    DLLLOCAL void start();
+
+    //! Sets the monitor for images that are read with the settings
+    DLLLOCAL void attach(ImageInfo* info);
+
+    //! Sets the monitor for the wand and the images in it
+    DLLLOCAL void attach(MagickWand* wand);
+
+    //! Returns false if the call must stop; for steps that ImageMagick doesn't report
+    DLLLOCAL bool proceed();
+
+    //! Raises an exception if the call was stopped
+    /** ImageMagick can report success for a call that was stopped, so this must also be called after a success
+
+        @return true if an exception was raised
+    */
+    DLLLOCAL bool check(ExceptionSink* xsink);
+
+private:
+    //! why the call was stopped
+    enum : int { None = 0, Cancelled = 1, Expired = 2 };
+
+    std::atomic<int> stopped{None};
+    //! the end of the call's time in milliseconds
+    std::atomic<int64> deadline{0};
+    //! the time limit of the call in milliseconds
+    std::atomic<int64> limit{0};
+
+    //! The callback
+    static MagickBooleanType callback(const char* tag, const MagickOffsetType offset, const MagickSizeType size,
+        void* client_data);
+};
 
 //! RAII wrapper for temporary PixelWand objects
 class PixelWandHelper {
@@ -60,6 +121,45 @@ public:
 private:
     PixelWand* pw;
 };
+
+//! Returns the greatest number of images that are read from one file or value
+DLLLOCAL MagickSizeType getImageCountLimit();
+
+//! Raises an exception if there are more images than can be read from one file or value
+/** @return 0 if the images can be read, -1 if \c IMAGEMAGICK-LIMIT-ERROR was raised
+*/
+DLLLOCAL int checkImageCount(MagickSizeType count, ExceptionSink* xsink);
+
+//! The greatest size of the text, the profiles and the other data beside the pixels in one value, in bytes
+#define IM_METADATA_LIMIT (32 * 1024 * 1024)
+
+//! The highest number of comments in PNM data, and of comments and profile segments in JPEG data, in one value
+/** For each of them, ImageMagick goes over all of the text or the profile that it collected before
+*/
+#define IM_METADATA_PARTS 2000
+
+class ImageMonitor;
+
+//! Raises an exception if the data beside the pixels in PNG, MNG, JNG, TIFF, JPEG or PNM data exceeds a limit
+/** ImageMagick's limits don't count it: compressed text in a PNG can be a thousand times as large as the data, and all
+    images in a TIFF can name the same profile.  PNG, MNG and JNG data is found wherever it is in the given data, as
+    other formats can hold it, too.  In TIFF data, what is named only once is not counted, and the number of images is
+    checked, too.  JPEG and PNM data can have many small comments and profile segments, and ImageMagick goes over all of
+    the text or the profile that it collected before for each of them, so their number is limited (\c IM_METADATA_PARTS)
+
+    @param data the data
+    @param len the size of the data
+    @param monitor stops the check; its time must have been started
+    @param xsink exception sink
+
+    @return 0 if the data can be decoded, -1 if \c IMAGEMAGICK-LIMIT-ERROR or the exception of a stopped call was raised
+*/
+DLLLOCAL int checkMetadata(const void* data, size_t len, ImageMonitor& monitor, ExceptionSink* xsink);
+
+//! Raises an exception for an error of ImageMagick; the error is cleared
+/** @return true if an error was found
+*/
+DLLLOCAL bool checkMagickError(ExceptionInfo* ex, const char* context, ExceptionSink* xsink);
 
 //! Check for MagickWand errors and raise Qore exceptions
 /** @param wand the MagickWand to check
@@ -174,6 +274,9 @@ DLLLOCAL int checkMagickFileName(const char* path, ExceptionSink* xsink);
 */
 DLLLOCAL bool callerRestrictsFormats(bool sandboxed);
 
+//! Returns true if ImageMagick knows the format
+DLLLOCAL bool isKnownFormat(const char* format);
+
 //! Returns the format that ImageMagick decodes the given data in
 /** The format is decided as ImageMagick decides it: an explicit format that ImageMagick knows is used as it is;
     without one, or with one that it does not know (which ImageMagick ignores), the format is detected from the data
@@ -189,12 +292,15 @@ DLLLOCAL bool callerRestrictsFormats(bool sandboxed);
 */
 DLLLOCAL std::string getDecodeFormat(const void* data, size_t len, const char* format, const char* path);
 
-//! Refuses, for restricted calling code, a format that ImageMagick decodes with an external program or whose data
-//! names other files
-/** A format is refused if ImageMagick has no decoder of its own for it (it would decode it with a delegate), if a
-    delegate is configured for its coder (such as Ghostscript for PostScript and PDF), if it or its coder is one of the
-    formats decoded by Ghostscript or another external program, or if its data names other files or URLs that
-    ImageMagick reads, or embeds data in a format that ImageMagick detects (such as MVG, MSL, SVG, TEXT or WPG)
+//! Returns true for the formats HEIC, HEIF, AVIF and AVCI
+/** @param magick the format that the data is decoded in, as returned by getDecodeFormat()
+*/
+DLLLOCAL bool isHeifFormat(const char* magick);
+
+//! Refuses, for restricted calling code, a format that is not one of those that are decoded for such code
+/** Only formats whose decoders read no other files, run no other programs and are bounded by the module's limits are
+    decoded for such code: PNG, JPEG, GIF, WebP, TIFF, BMP, icons, HEIC, AVIF, PNM and TGA.  They are refused, too, if
+    ImageMagick has no decoder of its own for them or if a delegate is configured for their coder
 
     @param magick the format, as returned by getDecodeFormat()
 

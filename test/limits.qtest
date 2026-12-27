@@ -1,0 +1,1029 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+# Copyright (C) 2026 Qore Technologies, s.r.o.
+
+# The limits for images: memory, files, size, number of images and time
+
+%modern
+%no-child-restrictions
+
+%prepend-module-path "${SCRIPT_DIR}"
+
+%requires QUnit
+%requires Util
+%requires FsUtil
+%requires imagemagick
+%requires ImLentUser
+
+%exec-class ImageLimitsTest
+
+class ImageLimitsTest inherits QUnit::Test {
+    private {
+        const LimitError = "IMAGEMAGICK-LIMIT-ERROR";
+
+        #! an AVIF file with three images that share a color profile
+        const ThreeImages = parse_base64_string(""
+            "AAAAHGZ0eXBhdmlmAAAAAG1pZjFhdmlmbWlhZgAAAfhtZXRhAAAAAAAAACFoZGxyAAAAAAAAAABwaWN0AAAAAAAAAAAAAAAAAAAA"
+            "AA5waXRtAAAAAAABAAAASGlsb2MAAAAARAAABAABAAAAAQAAAhwAAAAlAAIAAAABAAACHAAAACUAAwAAAAEAAAIcAAAAJQAEAAAA"
+            "AQAAAkEAAAAmAAAAYmlpbmYAAAAAAAQAAAAVaW5mZQIAAAAAAQAAYXYwMQAAAAAVaW5mZQIAAAAAAgAAYXYwMQAAAAAVaW5mZQIA"
+            "AAAAAwAAYXYwMQAAAAAVaW5mZQIAAAAABAAARXhpZgAAAAAeaXJlZgAAAAAAAAASY2RzYwAEAAMAAQACAAMAAAD1aXBycAAAAMhp"
+            "cGNvAAAADGF2MUOBAAwAAAAAFGlzcGUAAAAAAAAAQAAAAEAAAAAQcGl4aQAAAAADCAgIAAAAkGNvbHJwcm9mAAAAhAAAAAAAAAAA"
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAYWNzcAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAJWlwbWEAAAAAAAAAAwABBIECAwQAAgSBAgME"
+            "AAMEgQIDBAAAAFNtZGF0EgAKCRgVf/2CAhoNCDIWGAAKKKKEALTbeoVuXP/wamhLV1r9gAAAAABJSSoACAAAAAAAAAAAAGVlZWVl"
+            "ZWVlZWVlZWVlZWVlZWVl");
+
+        #! the test directory
+        string dir;
+    }
+
+    constructor() : QUnit::Test("imagemagick limits", "1.0", \ARGV) {
+        addTestCase("the module's limits", \limitsTest());
+        addTestCase("width and height", \sizeTest());
+        addTestCase("memory and files", \memoryTest());
+        addTestCase("number of images", \imagesTest());
+        addTestCase("text and color profiles", \metadataTest());
+        addTestCase("directories of TIFF data", \tiffTest());
+        addTestCase("images of AVIF data", \avifTest());
+        addTestCase("comments and profile segments", \partsTest());
+        addTestCase("files", \fileTest());
+        addTestCase("one image in two threads", \threadsTest());
+        addTestCase("two images in one call", \sourceTest());
+        addTestCase("temporary files of stopped calls", \stoppedFilesTest());
+        addTestCase("data with too many images", \stopEarlyTest());
+        addTestCase("formats", \formatTest());
+        addTestCase("time for one call", \timeTest());
+        addTestCase("time for reading", \readTimeTest());
+        addTestCase("who can set the time", \setTimeTest());
+        set_return_value(main());
+    }
+
+    globalSetUp() {
+        dir = make_tmp_dir("qore-imagemagick-limits-");
+    }
+
+    globalTearDown() {
+        remove_tree(dir);
+    }
+
+    #! runs code in a process of its own, as ImageMagick reads the environment when the module is loaded
+    private string run(hash<string, string> env, string code) {
+        string path = dir + DirSep + "child.q";
+        File f();
+        f.open2(path, O_CREAT | O_TRUNC | O_WRONLY);
+        f.write("%modern\n%requires imagemagick\nstring sub attempt(code c) {\n    try {\n"
+            "        return c().toString();\n    } catch (hash<ExceptionInfo> ex) {\n"
+            "        return ex.err;\n    }\n}\n" + code);
+        f.close();
+        string vars = foldl $1 + " " + $2, (map sprintf("%s='%s'", $1.key, $1.value), env.pairIterator());
+        return trim(backquote(vars + " qore --enable-debug '" + path + "' 2>&1"));
+    }
+
+    limitsTest() {
+        hash<ImageLimits> limits = MagickImage::getLimits();
+        # the security policy of the host can be stricter
+        hash<string, int> max = {
+            "memory": 1024 * 1024 * 1024,
+            "map": 2048 * 1024 * 1024,
+            "area": 256000000,
+            "disk": 8192 * 1024 * 1024,
+            "width": 32000,
+            "height": 32000,
+            "images": 10000,
+            "metadata": 32 * 1024 * 1024,
+            "metadata_parts": 2000,
+            "time": 120000,
+        };
+        assertEq(sort(keys max), sort(keys limits));
+        foreach hash<auto> i in (max.pairIterator()) {
+            assertGt(0, limits{i.key}, i.key);
+            assertGe(limits{i.key}, i.value, i.key);
+        }
+
+        # a limit in the environment is kept, also a greater one, but never above the policy
+        assertEq("65536 " + limits.map, run({"MAGICK_MEMORY_LIMIT": "64KiB"},
+            "hash<ImageLimits> l = MagickImage::getLimits(); printf('%d %d', l.memory, l.map);"));
+        assertEq("19999", run({"MAGICK_LIST_LENGTH_LIMIT": "20000"},
+            "printf('%d', MagickImage::getLimits().images);"));
+        int memory = run({"MAGICK_MEMORY_LIMIT": "3GiB"}, "printf('%d', MagickImage::getLimits().memory);").toInt();
+        assertTrue(inlist(memory, (3 * 1024 * 1024 * 1024, limits.memory)), memory.toString());
+    }
+
+    sizeTest() {
+        hash<ImageLimits> limits = MagickImage::getLimits();
+        MagickImage img(limits.width, 1, "white");
+        assertEq(limits.width, img.width());
+        assertThrows(LimitError, "width or height", sub () { MagickImage i(limits.width + 1, 1, "white"); });
+        assertThrows(LimitError, "width or height", sub () { MagickImage i(1, limits.height + 1, "white"); });
+
+        # an image that says that it is greater is not decoded
+        binary data = binary(sprintf("P5\n%d 2\n255\n", limits.width + 1) + strmul("x", 2 * (limits.width + 1)));
+        assertThrows(LimitError, sub () { MagickImage i(data); });
+
+        # an operation that would exceed the limit leaves the image as it was
+        assertThrows(LimitError, \img.scale(), (limits.width + 1, 1));
+        assertEq(limits.width, img.width());
+
+        # other errors keep their code
+        assertThrows("IMAGEMAGICK-ERROR", sub () { MagickImage i(<00010203>); });
+    }
+
+    memoryTest() {
+        hash<string, string> env = {
+            "MAGICK_MEMORY_LIMIT": "1MiB",
+            "MAGICK_MAP_LIMIT": "1MiB",
+            "MAGICK_DISK_LIMIT": "1MiB",
+            "MAGICK_TEMPORARY_PATH": dir,
+        };
+        # too great for memory and files together, then one that fits
+        assertEq(LimitError + " 20 20", run(env, "
+            printf('%s ', attempt(int sub () {
+                MagickImage i(4000, 4000, 'white');
+                i.blur(0.0, 2.0);
+                return i.width();
+            }));
+            MagickImage i(20, 20, 'white');
+            i.blur(0.0, 1.0);
+            printf('%d ', i.width());
+            # the image is as it was after an operation that needs too much
+            printf(attempt(int sub () { i.scale(4000, 4000); return 0; }) == 'IMAGEMAGICK-LIMIT-ERROR' ? '%d' : 'none',
+                i.width());
+        "));
+        assertEq((), glob(dir + DirSep + "magick-*") ?? (), "no temporary file is left");
+
+        # files are used if they are allowed, and are gone afterwards
+        assertEq("2000", run(env + {"MAGICK_DISK_LIMIT": "1GiB"}, "
+            printf('%s', attempt(int sub () {
+                MagickImage i(2000, 2000, 'white');
+                i.blur(0.0, 2.0);
+                return i.width();
+            }));
+        "));
+        assertEq((), glob(dir + DirSep + "magick-*") ?? (), "no temporary file is left");
+    }
+
+    #! the time of a call doesn't start again when another thread uses the image
+    threadsTest() {
+        MagickImage img(2000, 2000, "white");
+        img.addNoise("Gaussian");
+        MagickImage small(2, 2, "red");
+        int time = MagickImage::getLimits().time;
+        on_exit MagickImage::setTimeLimit(time);
+        MagickImage::setTimeLimit(1s);
+        Counter started(2);
+        Counter done(2);
+        bool stop = False;
+        background sub () {
+            on_exit done.dec();
+            started.dec();
+            while (!stop) {
+                img.width();
+            }
+        }();
+        # an image that is used by a call for another image
+        background sub () {
+            on_exit done.dec();
+            started.dec();
+            while (!stop) {
+                small.composite(img, "Over", 0, 0);
+            }
+        }();
+        {
+            on_exit {
+                stop = True;
+                done.waitForZero();
+            }
+            started.waitForZero();
+            date start = now_us();
+            assertThrows(LimitError, "time limit of 1000 ms", \img.blur(), (400.0, 200.0));
+            # without the limit it takes minutes
+            assertLt(60, (now_us() - start).durationSeconds());
+        }
+        # the other image was not stopped for the first one
+        small.scale(4, 4);
+        assertEq(4, small.width());
+    }
+
+    #! a second image in a call counts for the time of that call
+    sourceTest() {
+        int time = MagickImage::getLimits().time;
+        on_exit MagickImage::setTimeLimit(time);
+        MagickImage source(400, 400, "red");
+        MagickImage::setTimeLimit(1ms);
+        # the time of this call is over when the image is used again
+        try {
+            source.blur(20.0, 10.0);
+        } catch (hash<ExceptionInfo> ex) {
+            assertEq(LimitError, ex.err);
+        }
+        MagickImage::setTimeLimit(120s);
+        MagickImage img(400, 400, "white");
+        source.setColorspace("Gray");
+        foreach string op in ("Over", "Multiply", "ColorBurn", "Displace") {
+            img.composite(source, op, 0, 0);
+            img.compositeGravity(source, op, "Center");
+        }
+        assertEq(400, source.width());
+        source.scale(200, 200);
+        assertEq(200, source.width());
+
+        # an image with itself
+        img.composite(img, "Multiply", 0, 0);
+        img.compositeGravity(img, "Multiply", "Center");
+        assertEq(400, img.width());
+        assertEq(400, img.copy().width());
+    }
+
+    #! a chunk of PNG data without its checksum: text with a wrong one is dropped after it was unpacked
+    private binary chunk(string name, binary data) {
+        return be32(data.size()) + binary(name) + data
+            + <00000000>;
+    }
+
+    #! returns the error of the call, or "none"
+    private string catch_err(code c) {
+        try {
+            c();
+        } catch (hash<ExceptionInfo> ex) {
+            return ex.err;
+        }
+        return "none";
+    }
+
+    private binary be32(int i) {
+        return parse_hex_string(sprintf("%08x", i));
+    }
+
+    private binary le32(int i) {
+        return parse_hex_string(sprintf("%02x%02x%02x%02x", i & 255, (i >> 8) & 255, (i >> 16) & 255, i >> 24));
+    }
+
+    #! text and color profiles
+    metadataTest() {
+        MagickImage img(2, 2, "red");
+        binary png = img.toData("PNG");
+        # the mark and the first chunk
+        binary start = png.substr(0, 33);
+        binary rest = png.substr(33);
+        # 1 MiB of text, compressed
+        binary packed = compress(strmul("a", 1024 * 1024));
+        hash<string, binary> chunks = {
+            "zTXt": chunk("zTXt", binary("k") + <0000> + packed),
+            "iTXt": chunk("iTXt", binary("k") + <0001000000> + packed),
+            "iCCP": chunk("iCCP", binary("k") + <0000> + packed),
+            "tEXt": chunk("tEXt", binary("k") + <00> + binary(strmul("a", 1024 * 1024))),
+            "eXIf": chunk("eXIf", binary("MM") + <002a00000008> + binary(strmul("a", 1024 * 1024))),
+            "prVt": chunk("prVt", binary(strmul("a", 1024 * 1024))),
+        };
+        code times = binary sub (binary b, int count) {
+            binary rv = binary();
+            for (int i = 0; i < count; ++i) {
+                rv += b;
+            }
+            return rv;
+        };
+        # each entry of an icon names the same PNG image
+        code icon = binary sub (binary data, int count) {
+            binary rv = <00000100> + le32(count).substr(0, 2);
+            for (int i = 0; i < count; ++i) {
+                rv += <0202000001002000> + le32(data.size()) + le32(6 + count * 16);
+            }
+            return rv + data;
+        };
+        # an animation with the given chunks
+        code mng = binary sub (binary data) {
+            binary header = be32(2) + be32(2) + be32(1000) + times(be32(0), 3) + be32(1);
+            return <8a4d4e470d0a1a0a> + chunk("MHDR", header) + data + chunk("MEND", binary());
+        };
+        string limit = "metadata limit";
+        foreach hash<auto> i in (chunks.pairIterator()) {
+            binary data = start + times(i.value, 33) + rest;
+            assertThrows(LimitError, limit, sub () { MagickImage n(data); }, NOTHING, i.key);
+            assertThrows(LimitError, limit, \img.pingData(), data, i.key + " ping");
+            assertThrows(LimitError, limit, \img.readData(), data, i.key + " read");
+            assertEq(1, img.numberImages());
+            assertEq(2, (new MagickImage(start + times(i.value, 2) + rest)).width(), i.key + " passes");
+        }
+        # after the pixels
+        assertThrows(LimitError, limit, sub () {
+            MagickImage n(png.substr(0, png.size() - 12) + times(chunks.zTXt, 33) + png.substr(png.size() - 12));
+        });
+        binary one = start + chunks.zTXt + rest;
+        assertThrows(LimitError, limit, sub () { MagickImage n(icon(one, 33), "ICO"); });
+        assertEq(3, (new MagickImage(icon(one, 3), "ICO")).numberImages());
+        # the decoder doesn't read the mark of the image, but only one of two signs
+        assertThrows(LimitError, limit, sub () {
+            MagickImage n(icon(<00000000> + one.substr(4), 33), "ICO");
+        });
+        # an animation of two images
+        assertEq(2, (new MagickImage(mng(times(one.substr(8), 2)))).numberImages());
+        assertThrows(LimitError, limit, sub () { MagickImage n(mng(times(one.substr(8), 33))); });
+        # chunks are found everywhere, as the decoder can go on inside of the pixels
+        binary pixels = chunk("IDAT", <aa> + times(chunks.zTXt, 33));
+        assertThrows(LimitError, limit, \img.pingData(), mng(start.substr(8) + pixels + rest));
+        # loops can repeat their chunks without an end
+        binary loop = chunk("LOOP", <00> + be32(10000));
+        binary end = chunk("ENDL", <00>);
+        foreach binary data in (loop + one.substr(8) + end, loop + loop + end + end, chunk("IDAT", <aa> + loop),
+            chunk("LOOP", <0000000000>)) {
+            assertThrows(LimitError, "has a loop", sub () { MagickImage n(mng(data)); });
+            assertThrows(LimitError, "has a loop", \img.pingData(), mng(data));
+        }
+        # the data is searched once, however many marks are in it
+        assertEq("IMAGEMAGICK-ERROR", catch_err(sub () { MagickImage n(times(<8a4d4e470d0a1a0a>, 512 * 1024)); }));
+        # a name in the pixels is no chunk if its size goes past the end
+        assertEq(1, (new MagickImage(mng(one.substr(8) + chunk("prVt", <7fffffff> + binary("zTXt")
+            + chunk("LOOP", <00>).substr(4))))).numberImages());
+        # a loop has at least a level and a number, so less data is no loop: these are the last bytes of another chunk
+        foreach int size in (0, 1, 4) {
+            assertEq(1, (new MagickImage(mng(chunk("prVt", be32(size) + binary("LOOP") + times(<00>, 8))
+                + one.substr(8)))).numberImages(), size.toString());
+        }
+        # the letters alone are no loop
+        assertEq(1, (new MagickImage(mng(chunk("tEXt", binary("k") + <00> + binary("LOOP")) + one.substr(8))))
+            .numberImages());
+
+        # a BMP image that holds a PNG image
+        code bmp = binary sub (binary data) {
+            binary header = le32(40) + le32(2) + le32(2) + <01000000> + le32(5) + le32(data.size()) + times(le32(0), 4);
+            return binary("BM") + le32(54 + data.size()) + le32(0) + le32(54) + header + data;
+        };
+        foreach binary data in (bmp(start + times(chunks.zTXt, 33) + rest), bmp(mng(loop + end))) {
+            assertThrows(LimitError, sub () { MagickImage n(data); });
+            assertThrows(LimitError, \img.pingData(), data);
+            # an array of bitmaps
+            assertThrows(LimitError, sub () { MagickImage n(binary("BA") + le32(14) + times(le32(0), 2) + data); });
+        }
+        assertEq(2, (new MagickImage(bmp(one))).width());
+        # data that starts like an icon
+        assertThrows(LimitError, limit, sub () {
+            MagickImage n(<000001000000> + start + times(chunks.zTXt, 33) + rest, "PICT");
+        });
+        # the data is searched in parts of 1 MiB
+        binary marked = start + times(chunks.zTXt, 33) + rest;
+        for (int i = 0; i < 10; ++i) {
+            binary data = binary(strmul("x", 1024 * 1024 - i)) + marked;
+            assertThrows(LimitError, limit, sub () { MagickImage n(data, "PICT"); }, NOTHING, i.toString());
+        }
+        # pixels are not counted
+        assertEq("IMAGEMAGICK-ERROR", catch_err(sub () {
+            MagickImage n(start + times(chunk("IDAT", binary(strmul("a", 1024 * 1024))), 33) + rest);
+        }));
+
+        # ordinary text and an ordinary profile stay as they are
+        string text = foldl $1 + "," + $2, (map $1.toString(), xrange(0, 20000));
+        img.setProperty("comment", text);
+        img = new MagickImage(img.toData("PNG"));
+        assertEq(text, img.getProperty("comment"));
+
+    }
+
+    #! a number in the byte order and the size of an offset
+    private binary num(int i, int size, bool big_endian) {
+        binary rv = binary();
+        for (int n = 0; n < size; ++n) {
+            rv += parse_hex_string(sprintf("%02x", (i >> (8 * (big_endian ? size - 1 - n : n))) & 255));
+        }
+        return rv;
+    }
+
+    #! returns TIFF data with the given number of images
+    /** @param pages the number of images
+        @param entries further entries of each directory: tag, type, count and the value, or NOTHING for the position of
+        "data"
+        @param data what the entries name; it is stored once, or once for each image if "own" is True
+        @param big_endian the byte order
+        @param big True for BigTIFF
+        @param own True if each image has its own data
+        @param circle True if the last directory names the first one as the next one
+    */
+    private binary tiff(int pages, list<auto> entries, binary data = binary(), bool big_endian = False,
+            bool big = False, bool own = False, bool circle = False) {
+        int offset = big ? 8 : 4;
+        code n = binary sub (int i, int size) { return num(i, size, big_endian); };
+        # one grey pixel
+        list<auto> all = (
+            (256, 3, 1, 1), (257, 3, 1, 1), (258, 3, 1, 8), (259, 3, 1, 1), (262, 3, 1, 1), (273, 4, 1, 0),
+            (277, 3, 1, 1), (278, 3, 1, 1), (279, 4, 1, 1),
+        ) + entries;
+        int start = big ? 16 : 8;
+        int dir_size = (big ? 8 : 2) + all.size() * (4 + 2 * offset) + offset;
+        int data_start = start + pages * dir_size;
+        list<string> hex((big_endian ? "4d4d" : "4949") + n(big ? 43 : 42, 2).toHex()
+            + (big ? n(8, 2) + n(0, 2) : binary()).toHex() + n(start, offset).toHex());
+        for (int i = 0; i < pages; ++i) {
+            string dir_hex = n(all.size(), big ? 8 : 2).toHex();
+            foreach list<auto> e in (all) {
+                int value = e[3] ?? (data_start + (own ? i * data.size() : 0));
+                # a value that is smaller than an offset is at its start
+                int size = e[2] == 1 && e[1] == 3 ? 2 : (e[2] == 1 && e[1] == 4 ? 4 : offset);
+                dir_hex += (n(e[0], 2) + n(e[1], 2) + n(e[2], offset) + n(value, size) + n(0, offset - size)).toHex();
+            }
+            int next = i < pages - 1 ? start + (i + 1) * dir_size : (circle ? start : 0);
+            hex += dir_hex + n(next, offset).toHex();
+        }
+        binary rv = parse_hex_string(hex.join(""));
+        for (int i = 0; i < (own ? pages : 1); ++i) {
+            rv += data;
+        }
+        return rv;
+    }
+
+    #! all images can name the same data
+    tiffTest() {
+        int mib = 1024 * 1024;
+        string limit = "metadata limit";
+        MagickImage img(1, 1, "red");
+        # a color profile: its size and its mark count
+        binary profile = be32(mib) + binary(strmul("\0", 32)) + binary("acsp") + binary(strmul("\0", mib - 40));
+        assertEq(mib, profile.size());
+        list<auto> icc = ((34675, 7, mib, NOTHING),);
+        # LONG8 is only read in BigTIFF data
+        foreach hash<auto> f in ({"n": "II"}, {"n": "MM", "e": True}, {"n": "II big", "b": True},
+            {"n": "MM big", "e": True, "b": True}) {
+            bool e = f.e ?? False;
+            bool b = f.b ?? False;
+            binary data = tiff(40, icc, profile, e, b);
+            assertLt(3 * mib, data.size());
+            assertThrows(LimitError, limit, sub () { MagickImage n(data); }, NOTHING, f.n);
+            assertThrows(LimitError, limit, \img.pingData(), data, f.n + " ping");
+            # what is named once is not counted, however much it is
+            data = tiff(40, icc, profile, e, b, True);
+            assertGt(40 * mib, data.size());
+            assertEq(40, (new MagickImage(data)).numberImages(), f.n + " own data");
+            assertEq(40, img.pingData(data).number_images, f.n + " own data ping");
+            # a few images that name the same data can be read
+            img = new MagickImage(tiff(3, icc, profile, e, b));
+            assertEq(3, img.numberImages(), f.n);
+
+            # the directories with the EXIF and the GPS data: one value of 1 MiB
+            int offset = b ? 8 : 4;
+            foreach int tag in (34665, 34853) {
+                int pages = 40;
+                # the directory is at the end, and its value is the start of the data
+                binary sub_dir = num(1, b ? 8 : 2, e) + num(37510, 2, e) + num(7, 2, e) + num(mib, offset, e)
+                    + num(8, offset, e) + num(0, offset, e) + profile;
+                assertThrows(LimitError, limit, sub () {
+                    MagickImage n(tiff(pages, ((tag, 4, 1, NOTHING),), sub_dir, e, b));
+                }, NOTHING, f.n + " " + tag);
+                assertEq(3, (new MagickImage(tiff(3, ((tag, 4, 1, NOTHING),), sub_dir, e, b))).numberImages(),
+                    f.n + " " + tag);
+            }
+        }
+        # the value of an offset with 64 bits is outside of the directory in data with 32-bit offsets, and inside of it
+        # in BigTIFF data
+        binary sub_dir = num(1, 2, False) + num(37510, 2, False) + num(7, 2, False) + num(mib, 4, False)
+            + num(8, 4, False) + num(0, 4, False);
+        int pos = 8 + 40 * (2 + 10 * 12 + 4);
+        assertThrows(LimitError, limit, sub () {
+            MagickImage n(tiff(40, ((34665, 16, 1, NOTHING),), num(pos + 8, 8, False) + sub_dir + profile));
+        });
+        # values with more than one byte
+        foreach list<int> t in ((3, 2), (4, 4), (12, 8)) {
+            assertThrows(LimitError, limit, sub () {
+                MagickImage n(tiff(40, ((65000, t[0], mib / t[1], NOTHING),), profile));
+            }, NOTHING, "type " + t[0]);
+        }
+        # a value cannot be larger than the data
+        assertEq(1, (new MagickImage(tiff(1, ((65000, 1, 0x7fffffff, NOTHING),)))).numberImages());
+        # Microsoft Office document images
+        assertThrows(LimitError, limit, sub () {
+            MagickImage n(<45502a00> + tiff(40, icc, profile).substr(4), "TIFF");
+        });
+
+        # the number of images is checked before any of them is read
+        string images = "more than 10000 images";
+        foreach binary data in (tiff(10001, ()), tiff(2, (), binary(), False, False, False, True)) {
+            assertThrows(LimitError, images, sub () { MagickImage n(data); });
+            assertThrows(LimitError, images, \img.pingData(), data);
+        }
+        # data that is cut off
+        binary whole = tiff(2, icc, profile);
+        foreach int size in (0, 1, 4, 7, 8, 9, 10, 40, 133, 135, 200) {
+            assertTrue(inlist(catch_err(sub () { MagickImage n(whole.substr(0, size), "TIFF"); }),
+                ("IMAGEMAGICK-ERROR", "none")), size.toString());
+        }
+
+        # an ordinary document: each page has its own profile
+        img = new MagickImage(64, 64, "white");
+        for (int i = 1; i < 100; ++i) {
+            img.readData((new MagickImage(64, 64, i % 2 ? "red" : "blue")).toData("PNG"));
+        }
+        string path = dir + DirSep + "document.tiff";
+        img.writeFiles(path);
+        assertEq(100, (new MagickImage(ReadOnlyFile::readBinaryFile(path))).numberImages());
+    }
+
+    #! only the first image is read from data, as all images can name the same profile
+    avifTest() {
+        if (!MagickImage::queryFormats("AVIF")) {
+            testSkip("ImageMagick was built without AVIF support");
+        }
+        MagickImage img(1, 1, "red");
+        try {
+            img = new MagickImage(ThreeImages);
+        } catch (hash<ExceptionInfo> ex) {
+            testSkip("no AVIF decoder: " + ex.desc);
+        }
+        assertEq((1, 64), (img.numberImages(), img.width()));
+        assertEq(1, img.pingData(ThreeImages).number_images);
+        assertEq(1, (new MagickImage(ThreeImages, "AVIF")).numberImages());
+        img.readData(ThreeImages);
+        assertEq(2, img.numberImages());
+        # unrestricted code reads all of them from a file
+        string path = dir + DirSep + "three.avif";
+        File f();
+        f.open2(path, O_CREAT | O_TRUNC | O_WRONLY);
+        f.write(ThreeImages);
+        f.close();
+        assertEq(3, (new MagickImage(path)).numberImages());
+        Program p(PO_NEW_STYLE | PO_NO_EXTERNAL_PROCESS);
+        p.parse("%requires imagemagick\nint sub read(string path) { return (new MagickImage(path)).numberImages(); }\n"
+            "int sub readData(data d, string format) { return (new MagickImage(d, format)).numberImages(); }\n"
+            "int sub ping(data d) { MagickImage img(1, 1, 'red'); return img.pingData(d).number_images; }",
+            "restricted");
+        assertEq(1, p.callFunction("read", path));
+
+        # the format that is used decides, also if ImageMagick doesn't detect the data by its brand
+        foreach string brand in ("avif", "mif1", "msf1", "miaf", "avis", "zzzz") {
+            binary d = ThreeImages.substr(0, 8) + binary(brand) + ThreeImages.substr(12);
+            f.open2(path, O_CREAT | O_TRUNC | O_WRONLY);
+            f.write(d);
+            f.close();
+            foreach string format in ("AVIF", "HEIC") {
+                if (!MagickImage::queryFormats(format)) {
+                    continue;
+                }
+                string label = brand + " as " + format;
+                assertEq(1, (new MagickImage(d, format)).numberImages(), label);
+                assertEq(1, p.callFunction("readData", d, format), label);
+                string named = dir + DirSep + "named." + format.lwr();
+                f.open2(named, O_CREAT | O_TRUNC | O_WRONLY);
+                f.write(d);
+                f.close();
+                assertEq(1, p.callFunction("read", named), label);
+            }
+        }
+        assertEq(1, p.callFunction("ping", ThreeImages));
+    }
+
+    #! returns JPEG data with the given segments after its start
+    private binary jpeg(binary segments) {
+        MagickImage img(8, 8, "red");
+        binary d = img.toData("JPEG");
+        return d.substr(0, 2) + segments + d.substr(2);
+    }
+
+    #! returns the segment for a marker
+    private binary segment(int marker, binary d) {
+        int size = d.size() + 2;
+        return parse_hex_string(sprintf("ff%02x%04x", marker, size)) + d;
+    }
+
+    private binary times(binary d, int count) {
+        # doubled, so that large data is made fast
+        binary rv = binary();
+        while (count) {
+            if (count & 1) {
+                rv += d;
+            }
+            d += d;
+            count = count >> 1;
+        }
+        return rv;
+    }
+
+    private readFails(binary d, string label, *string format) {
+        date start = now_us();
+        try {
+            if (format) {
+                new MagickImage(d, format);
+            } else {
+                new MagickImage(d);
+            }
+            fail(label);
+        } catch (hash<ExceptionInfo> ex) {
+            assertEq("IMAGEMAGICK-LIMIT-ERROR", ex.err, label + ": " + ex.desc);
+            assertRegex("metadata_parts limit", ex.desc, label);
+        }
+        # read by ImageMagick, some of them take minutes
+        assertLt(3000, (now_us() - start).durationMilliseconds(), label);
+    }
+
+    partsTest() {
+        MagickImage img(8, 8, "red");
+        # JPEG: comments and all kinds of application data
+        hash<string, binary> parts = {
+            "comments": segment(0xfe, binary("ab")),
+            "xmp": segment(0xe1, binary("abcdefghijkl")),
+            "icc": segment(0xe2, binary("ICC_PROFILE\0") + parse_hex_string("0101") + binary("x")),
+            "iptc": segment(0xed, binary("Photoshop 3.0\0abcdefgh")),
+            "empty": segment(0xe5, binary()),
+        };
+        foreach hash<auto> i in (parts.pairIterator()) {
+            readFails(jpeg(times(i.value, 200000)), i.key);
+            readFails(jpeg(times(i.value, 2001)), i.key);
+            assertEq(8, (new MagickImage(jpeg(times(i.value, 1990)))).width(), i.key);
+        }
+        # also with bytes between them, after short data that the decoder doesn't take in full, and between scans
+        readFails(jpeg(times(parts.comments + parse_hex_string("00ff00ffff"), 2001)), "bytes between");
+        binary hidden = segment(0xed, binary("abcdefghij") + parse_hex_string("fffe0004") + binary("ab")
+            + parse_hex_string("00000000"));
+        readFails(jpeg(times(hidden, 1500)), "in APP13 data");
+        hidden = segment(0xed, binary("Photoshop ") + parse_hex_string("fffe0004") + binary("ab")
+            + parse_hex_string("0000000000"));
+        readFails(jpeg(times(hidden, 1500)), "in APP13 data with the name");
+        # markers without data
+        readFails(jpeg(times(parse_hex_string("ffd0") + parts.comments, 2001)), "after restart markers");
+        binary d = img.toData("JPEG");
+        readFails(d.substr(0, -2) + times(parts.comments, 2001) + d.substr(-2), "after the pixels");
+        # what follows the end is not read
+        assertEq(8, (new MagickImage(d + parse_hex_string("0002") + times(parts.comments, 4000))).width());
+
+        # a large profile in full segments and some comments pass
+        img = new MagickImage(jpeg(times(segment(0xe2, binary("ICC_PROFILE\0") + parse_hex_string("0101")
+            + times(binary("x"), 65519)), 40) + times(parts.comments, 10)));
+        assertEq(8, img.width());
+        # the size is limited as in the other formats
+        try {
+            new MagickImage(jpeg(times(segment(0xfe, times(binary("x"), 65533)), 520)));
+            fail("large comments");
+        } catch (hash<ExceptionInfo> ex) {
+            assertEq("IMAGEMAGICK-LIMIT-ERROR", ex.err);
+            assertRegex("metadata limit", ex.desc);
+        }
+
+        # JPEG data in BMP data
+        binary bmp = binary("BM") + parse_hex_string("00000000000000003600000028000000080000000800000001001800"
+            "0400000000000000000000000000000000000000" "00000000");
+        readFails(bmp + jpeg(times(parts.comments, 2001)), "in BMP data");
+        readFails(binary("bm") + bmp.substr(2) + jpeg(times(parts.comments, 2001)), "in BMP data, small letters",
+            "BMP");
+
+        # the pixels of other BMP data can have any bytes
+        MagickImage pixels(100, 100, "#fffeff");
+        d = pixels.toData("BMP");
+        assertGt(30000, d.size());
+        assertEq(100, (new MagickImage(d)).width());
+
+        # PNM: comments in the header, between the numbers and in later images
+        binary comments = times(binary("#x\n"), 200000);
+        foreach string type in ("P1", "P2", "P3", "P4", "P5", "P6") {
+            readFails(binary(type + "\n") + comments + binary("1 1 255\n1 1 1\n"), type);
+        }
+        readFails(binary("P7\n") + comments + binary("WIDTH 1\nHEIGHT 1\nDEPTH 3\nMAXVAL 255\nENDHDR\nabc"), "P7");
+        readFails(binary("PF\n") + comments + binary("1 1\n1\nabcdabcdabcd"), "PF");
+        readFails(binary("P1\n2 1\n1") + comments + binary("1\n"), "P1, between the pixels");
+        readFails(binary("P2\n2 1 255\n1 ") + comments + binary("1\n"), "P2, between the pixels");
+        readFails(binary("P3\n1 1\n255\n1 1") + comments + binary("1\n"), "P3, between the colors");
+        hash<string, binary> images = {
+            "P1": binary("P1\n2 2\n1 0 01\n"),
+            "P2": binary("P2\n2 1 #y\n255\n1 1 \n"),
+            "P3": binary("P3\n1 1\n255\n1 1 1 \n"),
+            "P4": binary("P4\n9 2\nabcd"),
+            "P5": binary("P5\n3 2\n255\n######"),
+            "P5, 16 bits": binary("P5\n3 2\n65535\n############"),
+            "P5, 32 bits": binary("P5\n1 1\n65536\nabcd"),
+            "P6": binary("P6\n1 2\n255\n######"),
+            "P7, rgb": binary("P7\nWIDTH 1\nHEIGHT 2\nDEPTH 3\nMAXVAL 255\nTUPLTYPE RGB\nENDHDR\n######"),
+            "P7, rgb_alpha": binary("P7\n# c\nWIDTH 1\nHEIGHT 1\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n"
+                "####"),
+            "P7, grayscale": binary("P7\nWIDTH 2\nHEIGHT 1\nDEPTH 1\nMAXVAL 255\nTUPLTYPE GRAYSCALE\nENDHDR\n##"),
+            "P7, cmyk": binary("P7\nWIDTH 1\nHEIGHT 1\nDEPTH 4\nMAXVAL 255\nTUPLTYPE CMYK\nENDHDR\n####"),
+            "PF": binary("PF\n1 1\n-1.0\nabcdabcdabcd"),
+            "Pf": binary("Pf\n1 1\n-1.0\nabcd"),
+        };
+        binary next = binary("P6\n") + comments + binary("1 1 255\nabc");
+        foreach hash<auto> i in (images.pairIterator()) {
+            # the decoder finds the next image, too, so the row shows that the size is right
+            assertEq(2, (new MagickImage(i.value + binary("P6\n1 1 255\nabc"), "PNM")).numberImages(), i.key);
+            readFails(i.value + next, "after " + i.key, "PNM");
+        }
+        assertEq(1, (new MagickImage(binary("P5\n") + times(binary("#\n"), 2000) + binary("1 1 255\na"))).width());
+        readFails(binary("P5\n") + times(binary("#\n"), 2001) + binary("1 1 255\na"), "one more than the limit");
+        # pixels with the mark of comments and some comments pass
+        assertEq(300, (new MagickImage(binary("P5\n") + times(binary("# text\n"), 1990) + binary("300 200\n255\n")
+            + times(binary("#\n"), 30000))).width());
+
+        # the time and a cancel end the count, too
+        int time = MagickImage::getLimits().time;
+        MagickImage::setTimeLimit(1ms);
+        on_exit MagickImage::setTimeLimit(time);
+        try {
+            new MagickImage(binary("P5\n1 1 #") + times(binary("x"), 30 * 1024 * 1024) + binary("\n255\na"));
+            fail("time");
+        } catch (hash<ExceptionInfo> ex) {
+            assertEq("IMAGEMAGICK-LIMIT-ERROR", ex.err);
+            assertRegex("time limit", ex.desc);
+        }
+    }
+    #! files
+    fileTest() {
+        # files that restricted code reads are read into memory first
+        string path = dir + DirSep + "large.png";
+        File f();
+        f.open2(path, O_CREAT | O_WRONLY | O_TRUNC);
+        f.write((new MagickImage(2, 2, "red")).toData("PNG"));
+        string small = dir + DirSep + "small.png";
+        (new MagickImage(2, 2, "red")).writeFile(small);
+        f.setPos(300 * 1024 * 1024);
+        f.write(<00>);
+        f.close();
+        string rv = run({"MAGICK_MEMORY_LIMIT": "2MiB"}, "
+            Program p(PO_NEW_STYLE | PO_NO_EXTERNAL_PROCESS);
+            p.parse('%requires imagemagick\nint sub read(string path) { return (new MagickImage(path)).width(); }',
+                'restricted');
+            printf('%s ', attempt(any sub () { return p.callFunction('read', '" + small + "'); }));
+            try {
+                p.callFunction('read', '" + path + "');
+                printf('read');
+            } catch (hash<ExceptionInfo> ex) {
+                printf('%s %s', ex.err, ex.desc =~ /larger than the memory limit of 2097152 bytes/ ? 'size' : ex.desc);
+            }
+        ");
+        assertEq("2 " + LimitError + " size", rv);
+
+        # a range of pages
+        MagickImage img(10, 10, "red");
+        foreach string color in ("blue", "green", "white") {
+            img.readData((new MagickImage(20, 20, color)).toData("PNG"));
+        }
+        string doc = dir + DirSep + "doc.tiff";
+        img.writeFiles(doc);
+        assertEq(4, (new MagickImage(doc)).numberImages());
+        assertEq(2, (new MagickImage(doc + "[1-2]")).numberImages());
+        assertEq(LimitError, run({"MAGICK_LIST_LENGTH_LIMIT": "4"}, "
+            printf('%s', attempt(int sub () { return (new MagickImage('" + doc + "')).numberImages(); }));
+        "));
+        assertEq("2", run({"MAGICK_LIST_LENGTH_LIMIT": "4"}, "
+            printf('%s', attempt(int sub () { return (new MagickImage('" + doc + "[1-2]')).numberImages(); }));
+        "));
+    }
+
+    #! a call that is stopped leaves no temporary files
+    stoppedFilesTest() {
+        hash<string, string> env = {
+            "MAGICK_MEMORY_LIMIT": "1MiB",
+            "MAGICK_MAP_LIMIT": "1MiB",
+            "MAGICK_TEMPORARY_PATH": dir,
+        };
+        string rv = run(env, "
+            int sub files() { return (glob('" + dir + DirSep + "magick-*') ?? ()).size(); }
+            MagickImage img(3000, 3000, 'white');
+            # the pixels are in a file
+            printf('%d ', files());
+            MagickImage::setTimeLimit(200ms);
+            printf('%s ', attempt(int sub () { MagickImage i = img.copy(); i.blur(100.0, 50.0); return 0; }));
+            printf('%d ', files());
+            MagickImage::setTimeLimit(120s);
+            # the thread is cancelled before the call, so the call is stopped at its first report
+            Counter started(1);
+            Counter never(1);
+            Counter done(1);
+            string err;
+            int tid = background sub () {
+                on_exit done.dec();
+                try {
+                    started.dec();
+                    never.waitForZero();
+                } catch (hash<ExceptionInfo> ex) {
+                    try {
+                        MagickImage i = img.copy();
+                        i.blur(100.0, 50.0);
+                    } catch (hash<ExceptionInfo> ex1) {
+                        err = ex1.err;
+                    }
+                }
+            }();
+            started.waitForZero();
+            cancel_thread(tid);
+            done.waitForZero();
+            printf('%s %d ', err, files());
+            delete img;
+            printf('%d', files());
+        ");
+        assertEq("1 " + LimitError + " 1 PROGRAM-INTERRUPTED 1 0", rv);
+    }
+
+    #! writes a file with the given number of images
+    private string write(string format, int count) {
+        MagickImage img(8, 8, "white");
+        for (int i = 1; i < count; ++i) {
+            MagickImage next(8, 8, i % 2 ? "black" : "white");
+            img.readData(next.toData("PNG"));
+        }
+        assertEq(count, img.numberImages());
+        string path = sprintf("%s%simages-%d.%s", dir, DirSep, count, format);
+        img.writeFiles(path);
+        return path;
+    }
+
+    imagesTest() {
+        # ImageMagick allows less than its limit
+        hash<string, string> env = {"MAGICK_LIST_LENGTH_LIMIT": "6"};
+        assertEq("5", run(env, "printf('%d', MagickImage::getLimits().images);"));
+        foreach string format in (("gif", "tiff", "miff", "webp", "pnm")) {
+            if (!MagickImage::queryFormats(format.upr())) {
+                continue;
+            }
+            string ok = write(format, 5);
+            string more = write(format, 6);
+            assertEq(5, new MagickImage(ok).numberImages(), format);
+            assertEq(6, new MagickImage(more).numberImages(), format);
+            string code = sprintf("
+                MagickImage img(1, 1, 'white');
+                foreach string path in (('%s', '%s')) {
+                    binary data = ReadOnlyFile::readBinaryFile(path);
+                    printf('%%s ', attempt(int sub () { return (new MagickImage(data)).numberImages(); }));
+                    printf('%%s ', attempt(int sub () { return (new MagickImage(path)).numberImages(); }));
+                    printf('%%s ', attempt(int sub () { return img.pingData(data).number_images; }));
+                    printf('%%s ', attempt(int sub () { img.readData(data); return img.numberImages(); }));
+                }
+                printf('%%d', img.numberImages());
+            ", ok, more);
+            # reading more than allowed adds none of them
+            assertEq(sprintf("5 5 5 6 %s %s %s %s 6", LimitError, LimitError, LimitError, LimitError),
+                run(env, code), format);
+        }
+    }
+
+    #! data with too many images is refused without reading all of it
+    stopEarlyTest() {
+        hash<string, string> env = {"MAGICK_LIST_LENGTH_LIMIT": "6"};
+        # what follows the first images is no image
+        binary pnm = binary(strmul("P5\n1 1\n255\nx", 6) + "P5\nnone");
+        # an animation whose images have no data
+        binary frame = binary("ANMF") + <1000000000000000000000000000000000000000>;
+        binary webp = binary("RIFF") + <94000000> + binary("WEBP");
+        for (int i = 0; i < 6; ++i) {
+            webp += frame;
+        }
+        string code = "";
+        foreach binary data in (pnm, webp) {
+            code += sprintf("
+                binary data%d = <%s>;
+                printf('%%s ', attempt(string sub () { MagickImage i(data%d); return 'read'; }));
+                printf('%%s ', attempt(string sub () {
+                    return (new MagickImage(1, 1, 'white')).pingData(data%d).format;
+                }));
+            ", $#, data.toHex(), $#, $#);
+        }
+        list<string> formats = MagickImage::queryFormats("WEBP") ? (LimitError, LimitError, LimitError, LimitError)
+            : (LimitError, LimitError);
+        assertEq(formats, run(env, code).split(" ")[0..formats.size() - 1]);
+
+        # decoding stops after the first images: the memory of the process doesn't grow with those that follow
+        if (is_readable("/proc/self/status")) {
+            string rv = run(env, "
+                int sub peak() {
+                    return (ReadOnlyFile::readTextFile('/proc/self/status') =~ x/VmHWM:\\s+(\\d+)/)[0].toInt();
+                }
+                binary data = binary(strmul(\"P5\\n1 1\\n255\\nx\", 60000));
+                int before = peak();
+                printf('%s ', attempt(string sub () {
+                    return (new MagickImage(1, 1, 'white')).pingData(data).format;
+                }));
+                printf('%d', (peak() - before) / 1024);
+            ");
+            assertEq(LimitError, rv.split(" ")[0]);
+            # 60000 images need 800 MiB
+            assertGt(rv.split(" ")[1].toInt(), 200, rv);
+        }
+    }
+
+    formatTest() {
+        binary png = (new MagickImage(2, 2, "red")).toData("PNG");
+        MagickImage img(png, "PNG");
+        assertEq(binary("GIF8"), img.toData("GIF").substr(0, 4), "written in the given format");
+        img.setFormat("GIF");
+        assertEq(binary("GIF8"), img.toData().substr(0, 4), "written in the format that was set");
+        # the format of one read doesn't count for the next
+        string path = dir + DirSep + "image.gif";
+        img.writeFile(path);
+        img = new MagickImage(png, "PNG");
+        img.readFile(path);
+        assertEq((2, "GIF"), (img.numberImages(), img.format()));
+    }
+
+    timeTest() {
+        MagickImage img(2000, 2000, "white");
+        img.addNoise("Gaussian");
+        int time = MagickImage::getLimits().time;
+        {
+            on_exit MagickImage::setTimeLimit(time);
+            MagickImage::setTimeLimit(1s);
+            assertEq(1000, MagickImage::getLimits().time);
+            date start = now_us();
+            assertThrows(LimitError, "time limit of 1000 ms", \img.blur(), (400.0, 200.0));
+            assertGe(1000, (now_us() - start).durationMilliseconds());
+            # the time counts for each call: the image is older than the limit now, and it can still be used
+            assertEq(64, img.signature().size());
+            img.scale(100, 100);
+            assertEq(100, img.width());
+        }
+        assertEq(time, MagickImage::getLimits().time);
+    }
+
+    readTimeTest() {
+        # an image as text, whose rows take far longer to read than the limit
+        int time = MagickImage::getLimits().time;
+        on_exit MagickImage::setTimeLimit(time);
+        binary data = binary("P3\n3000 3000\n255\n" + strmul("7 8 9 ", 9000000));
+        assertEq(3000, new MagickImage(data).width());
+
+        MagickImage img(3, 3, "white");
+        string path = dir + DirSep + "slow.ppm";
+        File f();
+        f.open2(path, O_CREAT | O_TRUNC | O_WRONLY);
+        f.write(data);
+        f.close();
+        MagickImage::setTimeLimit(5ms);
+        assertThrows(LimitError, "time limit of 5 ms", \img.readData(), data);
+        assertThrows(LimitError, "time limit of 5 ms", \img.readFile(), path);
+        assertThrows(LimitError, "time limit of 5 ms", sub () { MagickImage i(data, "PPM"); });
+        assertEq((1, 3), (img.numberImages(), img.width()), "nothing is added");
+
+        # the time counts from the checks on, which look at all of the data; the image itself has one pixel
+        binary small = binary("P5\n1 1\n255\nx");
+        binary large = small + binary(strmul(" ", 64 * 1024 * 1024));
+        MagickImage::setTimeLimit(time);
+        int whole = clock_getmicros();
+        assertEq(1, (new MagickImage(large, "PGM")).width());
+        whole = clock_getmicros() - whole;
+        MagickImage::setTimeLimit(1ms);
+        # they end when the time is over, and not with the data: the fastest of some calls counts on a busy host
+        int stopped = whole;
+        for (int i = 0; i < 5; ++i) {
+            int start = clock_getmicros();
+            assertThrows(LimitError, "time limit of 1 ms", sub () { MagickImage img0(large, "PGM"); });
+            stopped = min(stopped, clock_getmicros() - start);
+        }
+        assertLt(whole / 2, stopped, "the checks are stopped");
+        MagickImage::setTimeLimit(5ms);
+
+        # also for restricted code
+        Program p(PO_NEW_STYLE | PO_NO_FILESYSTEM);
+        p.parse("%requires imagemagick
+            string sub read(binary data) {
+                try {
+                    MagickImage img(data);
+                    return 'read';
+                } catch (hash<ExceptionInfo> ex) {
+                    return ex.err;
+                }
+            }", "restricted");
+        assertEq(LimitError, p.callFunction("read", data));
+    }
+
+    setTimeTest() {
+        foreach int ms in ((-1, 0, 86400001)) {
+            assertThrows("IMAGEMAGICK-ERROR", "from 1 ms to 24 hours", \MagickImage::setTimeLimit(), ms);
+        }
+        assertEq(120000, MagickImage::getLimits().time);
+        Program p(PO_NEW_STYLE | PO_NO_PROCESS_CONTROL);
+        assertThrows("PARSE-EXCEPTION", sub () {
+            p.parse("%requires imagemagick\nsub set() { MagickImage::setTimeLimit(1000); }", "restricted");
+        });
+        assertEq(120000, MagickImage::getLimits().time);
+
+        # an object that the host lends to restricted code does not set it for that code
+        ImageUser user(new MagickImage(1, 1, "white"));
+        Program borrower(PO_NEW_STYLE | PO_NO_PROCESS_CONTROL);
+        borrower.parse("string sub set(object user, int ms) {
+            try {
+                user.setTimeLimit(ms);
+                return 'set';
+            } catch (hash<ExceptionInfo> ex) {
+                return ex.err;
+            }
+        }", "borrower");
+        if (IM_LENT_PATH_CHECKS) {
+            assertEq("PERMISSION-DENIED", borrower.callFunction("set", user, 5000));
+            assertEq(120000, MagickImage::getLimits().time);
+        }
+        # neither do code that a sandbox governs and what is lent to it, whatever its options are
+        SandboxManager sm();
+        sm.setFilesystemDefaultPolicy(False);
+        Program sandbox(PO_NEW_STYLE);
+        sandbox.setSandboxManager(sm);
+        sandbox.parse("%requires imagemagick
+            string sub set(*object user) {
+                try {
+                    if (user) {
+                        user.setTimeLimit(5000);
+                    } else {
+                        MagickImage::setTimeLimit(5000);
+                    }
+                    return 'set';
+                } catch (hash<ExceptionInfo> ex) {
+                    return ex.err;
+                }
+            }", "sandbox");
+        assertEq("PERMISSION-DENIED", sandbox.callFunction("set"));
+        assertEq("PERMISSION-DENIED", sandbox.callFunction("set", user));
+        assertEq(120000, MagickImage::getLimits().time);
+        on_exit MagickImage::setTimeLimit(120s);
+        user.setTimeLimit(5000);
+        assertEq(5000, MagickImage::getLimits().time, "the host sets it");
+    }
+}

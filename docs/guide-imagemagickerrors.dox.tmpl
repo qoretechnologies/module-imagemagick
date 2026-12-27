@@ -4,8 +4,10 @@
 
     @tableofcontents
 
-    All errors are raised as \c IMAGEMAGICK-ERROR exceptions with descriptive messages
-    from the ImageMagick library.
+    Errors are raised as \c IMAGEMAGICK-ERROR exceptions with descriptive messages from the ImageMagick library.
+
+    An image or a call that exceeds one of the limits for memory, files, size, number of images or time is refused with
+    \c IMAGEMAGICK-LIMIT-ERROR, which names the limit (see @ref imagemagicklimits).
 
     @par Error handling example:
     @code{.py}
@@ -14,6 +16,8 @@ try {
 } catch (hash<ExceptionInfo> ex) {
     if (ex.err == "IMAGEMAGICK-ERROR") {
         printf("ImageMagick error: %s\n", ex.desc);
+    } else if (ex.err == "IMAGEMAGICK-LIMIT-ERROR") {
+        printf("The image is too large: %s\n", ex.desc);
     }
 }
     @endcode

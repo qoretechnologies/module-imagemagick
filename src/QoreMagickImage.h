@@ -33,7 +33,7 @@
 #include <atomic>
 
 //! QoreMagickImage - private data class for MagickImage Qore class
-/** This class wraps a MagickWand* and is thread-safe via QoreRWLock.
+/** This class wraps a MagickWand* and is thread-safe: an object handles one call at a time.
     Each instance owns its own MagickWand.
 */
 class QoreMagickImage : public AbstractPrivateData {
@@ -56,12 +56,12 @@ public:
     //! Destructor
     DLLLOCAL virtual ~QoreMagickImage();
 
-    //! Check if the last operation was interrupted and raise PROGRAM-INTERRUPTED if so
-    /** @return true if interrupted (exception raised), false otherwise
+    //! Raises an exception if the last call was stopped (cancelled, or the time limit was reached)
+    /** @return true if an exception was raised
     */
-    DLLLOCAL bool checkInterrupted(ExceptionSink* xsink);
+    DLLLOCAL bool checkStopped(ExceptionSink* xsink);
 
-    //! Check the result of a MagickWand operation, consuming any pending interrupt flag on failure
+    //! Checks the result of a MagickWand operation and whether it was stopped
     DLLLOCAL bool checkOpResult(MagickBooleanType ok, const char* context, ExceptionSink* xsink);
 
     // --- I/O ---
@@ -213,19 +213,24 @@ public:
     DLLLOCAL QoreStringNode* getPixelColor(int64 x, int64 y, ExceptionSink* xsink);
     DLLLOCAL void setPixelColor(int64 x, int64 y, const char* color, ExceptionSink* xsink);
 
-    //! Get internal wand (for read-only operations)
-    DLLLOCAL MagickWand* getWand() const { return wand; }
-
 private:
     MagickWand* wand;
-    mutable QoreRWLock rwlock;
-    //! Flag set by progress monitor when interrupt is detected
-    std::atomic<bool> interrupted{false};
+    mutable QoreThreadLock lock;
+    //! Stops a call that is cancelled or reaches the time limit
+    ImageMonitor monitor;
 
-    //! Set up progress monitor for interruptible operations
+    //! Returns a copy of the wand, which the caller destroys; takes the lock
+    DLLLOCAL MagickWand* cloneWand() const;
+
+    //! Returns a copy of the images of another object for a call of this object, whose time counts for it then
+    /** The lock of this object must not be held: the source can be the same object
+
+        @return nullptr if an exception was raised
+    */
+    DLLLOCAL MagickWand* cloneSource(const QoreMagickImage& source, ExceptionSink* xsink);
+
+    //! Sets the monitor for the wand and its images and starts the time of the call
     DLLLOCAL void setupProgressMonitor();
-    //! Rebind per-image progress monitors on all images currently in wand to this object
-    DLLLOCAL void rebindImageProgressMonitors();
 
     //! Adds the images that the given wand decoded to this image (module-imagemagick#13)
     /** @return 0 if the images were added, -1 if an exception was raised
@@ -249,10 +254,6 @@ private:
         @return 0 if no image has a directory, -1 if \c PERMISSION-DENIED was raised
     */
     DLLLOCAL int checkNoDirectory(ExceptionSink* xsink);
-
-    //! Progress monitor callback - checks for sandbox interrupt
-    static MagickBooleanType progressMonitor(const char* tag, const MagickOffsetType offset,
-                                              const MagickSizeType size, void* client_data);
 };
 
 #endif // _QORE_IMAGEMAGICK_QOREMAGICKIMAGE_H

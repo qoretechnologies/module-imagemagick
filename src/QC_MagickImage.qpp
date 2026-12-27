@@ -179,6 +179,43 @@ const IM_NOISE_POISSON = "Poisson";
 const IM_NOISE_RANDOM = "Random";
 ///@}
 
+//! The limits for images
+/** They hold for the whole process; see @ref imagemagicklimits
+
+    @since %imagemagick 1.0
+*/
+hashdecl Qore::ImageMagick::ImageLimits {
+    //! The memory for pixels in bytes, for all images of the process together
+    int memory;
+
+    //! The memory-mapped files for pixels in bytes, used when the memory is taken, for all images together
+    int map;
+
+    //! The area in pixels up to which an image is kept in memory; a larger one is kept in files
+    int area;
+
+    //! The files for pixels in bytes, used when memory and memory-mapped files are taken, for all images together
+    int disk;
+
+    //! The greatest width of an image in pixels
+    int width;
+
+    //! The greatest height of an image in pixels
+    int height;
+
+    //! The greatest number of images that are read from one file or value
+    int images;
+
+    //! The text, the profiles and the other data beside the pixels that are unpacked from one value, in bytes
+    int metadata;
+
+    //! The number of comments in PNM data, and of comments and profile segments in JPEG data, in one value
+    int metadata_parts;
+
+    //! The time for one call in milliseconds
+    int time;
+}
+
 //! Image metadata information
 /** @since %imagemagick 1.0
 */
@@ -283,6 +320,7 @@ qclass MagickImage [arg=QoreMagickImage* img; ns=Qore::ImageMagick];
 /** @param path the path to the image file
 
     @throw IMAGEMAGICK-ERROR error reading the image file
+    @throw IMAGEMAGICK-LIMIT-ERROR a limit is exceeded; see @ref imagemagicklimits
     @throw FILESYSTEM-ACCESS-DENIED for code that a sandbox governs, the policy does not allow the file; for code that
     a sandbox governs or that is restricted from formats (see @ref imagemagickrestrictedformats), the name has
     ImageMagick syntax that selects a format or opens another file (a coder prefix such as \c "png:" or \c "r:", a
@@ -290,8 +328,7 @@ qclass MagickImage [arg=QoreMagickImage* img; ns=Qore::ImageMagick];
     @throw PERMISSION-DENIED the path is given by a method of an object of a module class that the host created and
     gave to code restricted from the \c FILESYSTEM functional domain (see @ref imagemagickcallerpaths)
     @throw PERMISSION-DENIED the calling code is restricted from formats (see @ref imagemagickrestrictedformats) and
-    ImageMagick would decode the data in a format that it decodes with an external program (such as PostScript or PDF
-    with Ghostscript) or whose data names other files (such as \c MVG, \c SVG, \c MSL or \c TEXT)
+    ImageMagick would decode the data in a format that is not decoded for such code
 */
 MagickImage::constructor(string path) [dom=FILESYSTEM;flags=NAMED_ARGS] {
     ReferenceHolder<QoreMagickImage> holder(new QoreMagickImage(path->c_str(), xsink), xsink);
@@ -305,9 +342,9 @@ MagickImage::constructor(string path) [dom=FILESYSTEM;flags=NAMED_ARGS] {
 /** @param data binary data containing an image
 
     @throw IMAGEMAGICK-ERROR error reading the image data
+    @throw IMAGEMAGICK-LIMIT-ERROR a limit is exceeded; see @ref imagemagicklimits
     @throw PERMISSION-DENIED the calling code is restricted from formats (see @ref imagemagickrestrictedformats) and
-    ImageMagick would decode the data in a format that it decodes with an external program (such as PostScript or PDF
-    with Ghostscript) or whose data names other files (such as \c MVG, \c SVG, \c MSL or \c TEXT)
+    ImageMagick would decode the data in a format that is not decoded for such code
 */
 MagickImage::constructor(binary data) [flags=NAMED_ARGS] {
     ReferenceHolder<QoreMagickImage> holder(new QoreMagickImage(data, xsink), xsink);
@@ -322,11 +359,10 @@ MagickImage::constructor(binary data) [flags=NAMED_ARGS] {
     @param format the image format (e.g. "PNG", "JPEG")
 
     @throw IMAGEMAGICK-ERROR error reading the image data
+    @throw IMAGEMAGICK-LIMIT-ERROR a limit is exceeded; see @ref imagemagicklimits
     @throw PERMISSION-DENIED the calling code is restricted from formats (see @ref imagemagickrestrictedformats) and
-    the format is one that ImageMagick decodes with an external program (such as \c PS, \c EPS or \c PDF with
-    Ghostscript) or whose data names other files (such as \c MVG, \c SVG, \c MSL or \c TEXT); a format that
-    ImageMagick does not know is ignored, as ImageMagick ignores it, and the format that it detects in the data is
-    refused in the same way
+    the format is not decoded for such code; a format that ImageMagick does not know is ignored, as ImageMagick
+    ignores it, and the format that it detects in the data is checked in the same way
 */
 MagickImage::constructor(binary data, string format) [flags=NAMED_ARGS] {
     ReferenceHolder<QoreMagickImage> holder(new QoreMagickImage(data, format->c_str(), xsink), xsink);
@@ -342,6 +378,7 @@ MagickImage::constructor(binary data, string format) [flags=NAMED_ARGS] {
     @param background_color the background color name (e.g. "white", "black", "#FF0000", "transparent")
 
     @throw IMAGEMAGICK-ERROR error creating the image
+    @throw IMAGEMAGICK-LIMIT-ERROR a limit is exceeded; see @ref imagemagicklimits
 */
 MagickImage::constructor(int width, int height, string background_color = "white") [flags=NAMED_ARGS] {
     ReferenceHolder<QoreMagickImage> holder(
@@ -379,6 +416,7 @@ MagickImage::destructor() {
 /** @param path the path to the image file
 
     @throw IMAGEMAGICK-ERROR error reading the image file
+    @throw IMAGEMAGICK-LIMIT-ERROR a limit is exceeded; see @ref imagemagicklimits
     @throw FILESYSTEM-ACCESS-DENIED for code that a sandbox governs, the policy does not allow the file; for code that
     a sandbox governs or that is restricted from formats (see @ref imagemagickrestrictedformats), the name has
     ImageMagick syntax that selects a format or opens another file (a coder prefix such as \c "png:" or \c "r:", a
@@ -386,8 +424,7 @@ MagickImage::destructor() {
     @throw PERMISSION-DENIED the path is given by a method of an object of a module class that the host created and
     gave to code restricted from the \c FILESYSTEM functional domain (see @ref imagemagickcallerpaths)
     @throw PERMISSION-DENIED the calling code is restricted from formats (see @ref imagemagickrestrictedformats) and
-    ImageMagick would decode the data in a format that it decodes with an external program (such as PostScript or PDF
-    with Ghostscript) or whose data names other files (such as \c MVG, \c SVG, \c MSL or \c TEXT)
+    ImageMagick would decode the data in a format that is not decoded for such code
 */
 nothing MagickImage::readFile(string path) [dom=FILESYSTEM;flags=NAMED_ARGS] {
     img->readFile(path->c_str(), xsink);
@@ -397,9 +434,9 @@ nothing MagickImage::readFile(string path) [dom=FILESYSTEM;flags=NAMED_ARGS] {
 /** @param data binary data containing an image
 
     @throw IMAGEMAGICK-ERROR error reading the image data
+    @throw IMAGEMAGICK-LIMIT-ERROR a limit is exceeded; see @ref imagemagicklimits
     @throw PERMISSION-DENIED the calling code is restricted from formats (see @ref imagemagickrestrictedformats) and
-    ImageMagick would decode the data in a format that it decodes with an external program (such as PostScript or PDF
-    with Ghostscript) or whose data names other files (such as \c MVG, \c SVG, \c MSL or \c TEXT)
+    ImageMagick would decode the data in a format that is not decoded for such code
 */
 nothing MagickImage::readData(binary data) [flags=NAMED_ARGS] {
     img->readData(data, xsink);
@@ -411,6 +448,7 @@ nothing MagickImage::readData(binary data) [flags=NAMED_ARGS] {
     @return an @ref Qore::ImageMagick::ImageInfo hash with image metadata
 
     @throw IMAGEMAGICK-ERROR error pinging the image file
+    @throw IMAGEMAGICK-LIMIT-ERROR a limit is exceeded; see @ref imagemagicklimits
     @throw FILESYSTEM-ACCESS-DENIED for code that a sandbox governs, the policy does not allow the file; for code that
     a sandbox governs or that is restricted from formats (see @ref imagemagickrestrictedformats), the name has
     ImageMagick syntax that selects a format or opens another file (a coder prefix such as \c "png:" or \c "r:", a
@@ -418,8 +456,7 @@ nothing MagickImage::readData(binary data) [flags=NAMED_ARGS] {
     @throw PERMISSION-DENIED the path is given by a method of an object of a module class that the host created and
     gave to code restricted from the \c FILESYSTEM functional domain (see @ref imagemagickcallerpaths)
     @throw PERMISSION-DENIED the calling code is restricted from formats (see @ref imagemagickrestrictedformats) and
-    ImageMagick would decode the data in a format that it decodes with an external program (such as PostScript or PDF
-    with Ghostscript) or whose data names other files (such as \c MVG, \c SVG, \c MSL or \c TEXT)
+    ImageMagick would decode the data in a format that is not decoded for such code
 */
 hash<ImageInfo> MagickImage::pingFile(string path) [dom=FILESYSTEM;flags=NAMED_ARGS] {
     return img->pingFile(path->c_str(), xsink);
@@ -431,9 +468,9 @@ hash<ImageInfo> MagickImage::pingFile(string path) [dom=FILESYSTEM;flags=NAMED_A
     @return an @ref Qore::ImageMagick::ImageInfo hash with image metadata
 
     @throw IMAGEMAGICK-ERROR error pinging the image data
+    @throw IMAGEMAGICK-LIMIT-ERROR a limit is exceeded; see @ref imagemagicklimits
     @throw PERMISSION-DENIED the calling code is restricted from formats (see @ref imagemagickrestrictedformats) and
-    ImageMagick would decode the data in a format that it decodes with an external program (such as PostScript or PDF
-    with Ghostscript) or whose data names other files (such as \c MVG, \c SVG, \c MSL or \c TEXT)
+    ImageMagick would decode the data in a format that is not decoded for such code
 */
 hash<ImageInfo> MagickImage::pingData(binary data) [flags=NAMED_ARGS] {
     return img->pingData(data, xsink);
@@ -1612,4 +1649,71 @@ static list<string> MagickImage::queryFormats(string pattern = "*") [flags=RET_V
     }
     MagickRelinquishMemory(formats);
     return l.release();
+}
+
+//! Returns the limits for images
+/** @return the limits that are in force in this process; see @ref imagemagicklimits
+
+    @par Example:
+    @code{.py}
+hash<ImageLimits> limits = MagickImage::getLimits();
+printf("%d x %d pixels, %d ms\n", limits.width, limits.height, limits.time);
+    @endcode
+*/
+static hash<ImageLimits> MagickImage::getLimits() [flags=CONSTANT] {
+    ReferenceHolder<QoreHashNode> h(new QoreHashNode(hashdeclImageLimits, xsink), xsink);
+    static const struct {
+        const char* key;
+        ResourceType type;
+    } limits[] = {
+        {"memory", MemoryResource},
+        {"map", MapResource},
+        {"area", AreaResource},
+        {"disk", DiskResource},
+        {"width", WidthResource},
+        {"height", HeightResource},
+    };
+    for (const auto& i : limits) {
+        MagickSizeType limit = GetMagickResourceLimit(i.type);
+        h->setKeyValue(i.key, limit > static_cast<MagickSizeType>(INT64_MAX) ? INT64_MAX
+            : static_cast<int64>(limit), xsink);
+    }
+    MagickSizeType images = getImageCountLimit();
+    h->setKeyValue("images", images > static_cast<MagickSizeType>(INT64_MAX) ? INT64_MAX : static_cast<int64>(images),
+        xsink);
+    h->setKeyValue("metadata", static_cast<int64>(IM_METADATA_LIMIT), xsink);
+    h->setKeyValue("metadata_parts", static_cast<int64>(IM_METADATA_PARTS), xsink);
+    h->setKeyValue("time", getTimeLimit(), xsink);
+    return h.release();
+}
+
+//! Sets the time for one call, for the whole process
+/** The time counts for each call by itself, not for the life of an image. A lower time in ImageMagick's security policy
+    stays. See @ref imagemagicklimits.
+
+    @param time the time, from 1 ms to 24 hours; an integer is a number of milliseconds
+
+    @par Example:
+    @code{.py}
+MagickImage::setTimeLimit(10m);
+    @endcode
+
+    @throw IMAGEMAGICK-ERROR the time is out of range
+    @throw PERMISSION-DENIED the calling code, or the code that a host-created object was lent to, is restricted from
+    the \c PROCESS_CONTROL functional domain, or a sandbox governs it
+*/
+static nothing MagickImage::setTimeLimit(timeout time) [dom=PROCESS;flags=NAMED_ARGS] {
+    QoreSandboxManagerHelper smh(QoreSandboxManagerHelper::Policy);
+    if (smh || callerRestricts(QDOM_PROCESS, false)) {
+        xsink->raiseException("PERMISSION-DENIED", "the time limit holds for the whole process; the calling code (also "
+            "the code that a host-created object was lent to) is restricted from the PROCESS_CONTROL functional "
+            "domain, or a sandbox governs it");
+        return QoreValue();
+    }
+    if (time < 1 || time > 24 * 3600 * 1000) {
+        xsink->raiseException("IMAGEMAGICK-ERROR", "the time limit must be from 1 ms to 24 hours; got " QLLD " ms",
+            time);
+        return QoreValue();
+    }
+    setTimeLimit(time);
 }

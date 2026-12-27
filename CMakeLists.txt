@@ -25,6 +25,7 @@ endif()
 include(GNUInstallDirs)
 
 find_package(Qore 2.0 REQUIRED)
+find_package(ZLIB REQUIRED)
 
 # Find ImageMagick 7 MagickWand library via pkg-config
 include(FindPkgConfig)
@@ -156,7 +157,7 @@ add_dependencies(${module_name} QORE_INC_FILES)
 if (MAGICKWAND_LIBRARY_DIRS)
     target_link_directories(${module_name} PRIVATE ${MAGICKWAND_LIBRARY_DIRS})
 endif()
-target_link_libraries(${module_name} ${MAGICKWAND_LIBRARIES} ${QORE_LIBRARY})
+target_link_libraries(${module_name} ${MAGICKWAND_LIBRARIES} ZLIB::ZLIB ${QORE_LIBRARY})
 
 set(MODULE_DOX_INPUT ${CMAKE_CURRENT_BINARY_DIR}/mainpage.dox ${QPP_DOX})
 

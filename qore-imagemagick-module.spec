@@ -22,6 +22,7 @@ BuildRequires: cmake >= 3.21
 BuildRequires: make
 BuildRequires: gcc-c++
 BuildRequires: pkgconfig(MagickWand) >= 7.0
+BuildRequires: pkgconfig(zlib)
 BuildRequires: urw-base35-fonts
 Requires: urw-base35-fonts
 %if 0%{?suse_version}

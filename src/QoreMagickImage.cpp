@@ -28,131 +28,229 @@
 
 #include <climits>
 
-void QoreMagickImage::rebindImageProgressMonitors() {
-    if (!wand || MagickGetNumberImages(wand) == 0) {
-        return;
+//! the lock of an image for one call, whose time starts when the lock is held
+/** An image handles one call at a time: its images report their progress to one monitor, so the time of one call must
+    not start again with another one, and ImageMagick's wands cannot be used by two threads at the same time
+*/
+class ImageCallLocker {
+public:
+    DLLLOCAL ImageCallLocker(QoreThreadLock& lock, ImageMonitor& monitor) : locker(lock) {
+        monitor.start();
     }
-    ssize_t saved_idx = MagickGetIteratorIndex(wand);
-    MagickResetIterator(wand);
-    while (MagickNextImage(wand) != MagickFalse) {
-        MagickSetImageProgressMonitor(wand, progressMonitor, this);
-    }
-    if (saved_idx >= 0) {
-        MagickSetIteratorIndex(wand, saved_idx);
-    } else {
-        MagickResetIterator(wand);
-    }
-}
+
+private:
+    AutoLocker locker;
+};
 
 void QoreMagickImage::setupProgressMonitor() {
     if (wand) {
-        MagickSetProgressMonitor(wand, progressMonitor, this);
-        rebindImageProgressMonitors();
+        monitor.start();
+        monitor.attach(wand);
     }
 }
 
-MagickBooleanType QoreMagickImage::progressMonitor(const char* tag, const MagickOffsetType offset,
-                                                    const MagickSizeType size, void* client_data) {
-    QoreMagickImage* self = static_cast<QoreMagickImage*>(client_data);
-    if (qore_check_cancel(nullptr, "image processing")) {
-        self->interrupted.store(true, std::memory_order_release);
-        return MagickFalse;  // Cancel the operation
+bool QoreMagickImage::checkStopped(ExceptionSink* xsink) {
+    if (!monitor.check(xsink)) {
+        return false;
     }
-    return MagickTrue;
-}
-
-bool QoreMagickImage::checkInterrupted(ExceptionSink* xsink) {
-    if (interrupted.load(std::memory_order_acquire)) {
-        interrupted.store(false, std::memory_order_relaxed);
-        // Clear the MagickWand exception set by the cancelled operation
-        MagickClearException(wand);
-        xsink->raiseException("PROGRAM-INTERRUPTED", "ImageMagick operation interrupted");
-        return true;
-    }
-    return false;
+    // the exception that the stopped call set
+    MagickClearException(wand);
+    return true;
 }
 
 bool QoreMagickImage::checkOpResult(MagickBooleanType ok, const char* context, ExceptionSink* xsink) {
+    // ImageMagick can report success for a call that was stopped
+    if (checkStopped(xsink)) {
+        return false;
+    }
     if (ok == MagickFalse) {
-        if (!checkInterrupted(xsink)) {
-            checkMagickError(wand, context, xsink);
-        }
+        checkMagickError(wand, context, xsink);
         return false;
     }
     return true;
 }
 
-//! returns a new wand with the data decoded for restricted calling code, or nullptr if an exception was raised
-/** The format that ImageMagick would decode the data in is decided on the data first (getDecodeFormat()) and checked
-    (checkDecodeFormat()), and the data is then decoded in that format: ImageMagick does not detect it again, so it
-    decodes the bytes that were checked in the format that was checked (module-imagemagick#13)
+//! destroys a list of images when it goes out of scope
+class ImageListHolder {
+public:
+    DLLLOCAL explicit ImageListHolder(Image* images) : images(images) {
+    }
 
-    @param data the data
-    @param len the size of the data
-    @param format the explicit format, if any
-    @param path the path of the file that the data was read from, if any; the images get it as their file name
-    @param ping true to ping the data instead of decoding it
+    DLLLOCAL ~ImageListHolder() {
+        if (images) {
+            DestroyImageList(images);
+        }
+    }
+
+    ImageListHolder(const ImageListHolder&) = delete;
+    ImageListHolder& operator=(const ImageListHolder&) = delete;
+
+    //! the first image of the list
+    Image* images;
+};
+
+//! what images are read from
+struct ImageSource {
+    //! the data, or nullptr to have ImageMagick open the file
+    const void* data;
+    size_t len;
+    //! the explicit format, if any
+    const char* format;
+    //! the path of the file, if any
+    const char* path;
+};
+
+//! returns the number of images in WebP data, whose decoder reads them all without a limit
+static MagickSizeType countWebPImages(const void* data, size_t len) {
+    const unsigned char* p = static_cast<const unsigned char*>(data);
+    if (len < 12 || memcmp(p, "RIFF", 4) || memcmp(p + 8, "WEBP", 4)) {
+        return 0;
+    }
+    MagickSizeType count = 0;
+    // each image of an animation is a chunk: the name, the size and the data, padded to an even size
+    for (size_t pos = 12; len - pos >= 8;) {
+        if (!memcmp(p + pos, "ANMF", 4)) {
+            ++count;
+        }
+        size_t size = p[pos + 4] | (p[pos + 5] << 8) | (p[pos + 6] << 16) | (static_cast<size_t>(p[pos + 7]) << 24);
+        size += size & 1;
+        pos += 8;
+        if (size > len - pos) {
+            break;
+        }
+        pos += size;
+    }
+    return count;
+}
+
+//! returns a new wand with the images that were read, or nullptr if an exception was raised
+/** The settings are new for each call: a wand keeps the format of the data that it read last, so data read with it later
+    would be decoded in that format (module-imagemagick#10), and its images would be written in it whatever their format
+
+    For restricted calling code, the format that ImageMagick would decode the data in is decided on the data first
+    (getDecodeFormat()) and checked (checkDecodeFormat()), and the data is then decoded in that format: ImageMagick
+    does not detect it again, so it decodes the bytes that were checked in the format that was checked
+    (module-imagemagick#13)
+
+    @param src the data or the file
+    @param restricted true if the calling code is restricted from formats; a file must be read into memory then
+    @param ping true to ping the images instead of decoding them
+    @param monitor stops the call; it must live as long as the wand
+    @param context the description of the call for errors
 */
-static MagickWand* decodeForRestricted(const void* data, size_t len, const char* format, const char* path,
-        bool ping, ExceptionSink* xsink) {
-    if (!len) {
-        xsink->raiseException("IMAGEMAGICK-ERROR", "the image data is empty");
+static MagickWand* readImages(const ImageSource& src, bool restricted, bool ping, ImageMonitor& monitor,
+        const char* context, ExceptionSink* xsink) {
+    ImageInfoHolder info;
+    ExceptionInfoHolder ex;
+    if (!info.get() || !ex.get()) {
+        xsink->outOfMemory();
         return nullptr;
     }
-    std::string magick = getDecodeFormat(data, len, format, path);
-    if (checkDecodeFormat(magick.c_str(), xsink)) {
+    std::string magick;
+    if (restricted) {
+        assert(src.data || !src.len);
+        if (!src.len) {
+            xsink->raiseException("IMAGEMAGICK-ERROR", "the image data is empty");
+            return nullptr;
+        }
+        magick = getDecodeFormat(src.data, src.len, src.format, src.path);
+        if (checkDecodeFormat(magick.c_str(), xsink)) {
+            return nullptr;
+        }
+        // BlobToImage() and PingBlob() read the data with the format as a prefix ("PNG:<name>"), which ImageMagick
+        // does not override with the format that it detects; it takes the prefix as one only if no file with the whole
+        // name exists (GetPathComponent()), so the name is longer than a file name can be: also when a file or
+        // directory named "PNG:" exists, and for the prefixes of the nested reads of coders (such as BMP's
+        // "JPEG:<name>")
+        CopyMagickString(info->filename, std::string(NAME_MAX + 32, 'x').c_str(), MagickPathExtent);
+    } else if (isKnownFormat(src.format)) {
+        magick = src.format;
+    }
+    if (!magick.empty()) {
+        CopyMagickString(info->magick, magick.c_str(), MagickPathExtent);
+    }
+    // ImageMagick checks the number of images itself when it allocates the pixels of one, but its WebP decoder goes on
+    if (src.data && checkImageCount(countWebPImages(src.data, src.len), xsink)) {
         return nullptr;
     }
-    MagickWandHolder pw(NewMagickWand(), DestroyMagickWand);
-    if (!pw) {
-        xsink->raiseException("IMAGEMAGICK-ERROR", "cannot allocate a wand to read the image data");
+    // the checks count for the time of the call, too
+    monitor.start();
+    if (src.data && checkMetadata(src.data, src.len, monitor, xsink)) {
         return nullptr;
     }
-    // the data is decoded in the format that was checked: BlobToImage() and PingBlob() read it with the format as a
-    // prefix ("PNG:<name>"), which ImageMagick does not override with the format that it detects; it takes the prefix
-    // as one only if no file with the whole name exists (GetPathComponent()), so the name is longer than a file name
-    // can be: also when a file or directory named "PNG:" exists, and for the prefixes of the nested reads of coders
-    // (such as BMP's "JPEG:<name>")
-    MagickSetFilename(pw.get(), std::string(NAME_MAX + 32, 'x').c_str());
-    if (MagickSetFormat(pw.get(), magick.c_str()) == MagickFalse) {
-        if (!checkMagickError(pw.get(), "error setting the format of the image data", xsink)) {
-            xsink->raiseException("IMAGEMAGICK-ERROR", "error setting the format '%s' of the image data",
-                magick.c_str());
+    // the format that is used decides: the decoder also takes data that ImageMagick does not detect as HEIF data
+    bool first_only = src.len && isHeifFormat(restricted ? magick.c_str()
+        : getDecodeFormat(src.data, src.len, src.format, src.path).c_str());
+    if (first_only) {
+        // all images of HEIF data can name the same profile, and nothing limits what the decoder keeps for them
+        info->scene = 0;
+        info->number_scenes = 1;
+    }
+    if (restricted) {
+        // the decoder would decode the layers that Photoshop stores in a TIFF as PSD data
+        SetImageOption(info.get(), "tiff:ignore-layers", "true");
+    }
+    monitor.attach(info.get());
+    ImageListHolder list(nullptr);
+    if (src.data) {
+        list.images = ping ? PingBlob(info.get(), src.data, src.len, ex.get())
+            : BlobToImage(info.get(), src.data, src.len, ex.get());
+    } else {
+        CopyMagickString(info->filename, src.path, MagickPathExtent);
+        list.images = ping ? PingImage(info.get(), ex.get()) : ReadImage(info.get(), ex.get());
+    }
+    // ImageMagick can return the images that it read before the call was stopped
+    if (monitor.check(xsink)) {
+        return nullptr;
+    }
+    if (!list.images) {
+        if (!checkMagickError(ex.get(), context, xsink)) {
+            xsink->raiseException("IMAGEMAGICK-ERROR", "%s", context);
         }
         return nullptr;
     }
-    MagickBooleanType ok = ping ? MagickPingImageBlob(pw.get(), data, len) : MagickReadImageBlob(pw.get(), data, len);
-    if (ok == MagickFalse) {
-        const char* what = ping ? "error pinging image data" : "error reading image data";
-        if (!checkMagickError(pw.get(), what, xsink)) {
-            xsink->raiseException("IMAGEMAGICK-ERROR", "%s", what);
-        }
+    list.images = GetFirstImageInList(list.images);
+    if (first_only && GetNextImageInList(list.images)) {
+        // the decoder stops after the second image
+        DestroyImageList(SplitImageList(list.images));
+    }
+    if (checkImageCount(GetImageListLength(list.images), xsink)) {
         return nullptr;
     }
-    MagickSetFilename(pw.get(), "");
-    // the images get the file's name, and the montage directory of MIFF data is removed: it names images that
-    // ImageMagick reads with full file name syntax when the image is identified or written as JSON
-    MagickResetIterator(pw.get());
-    while (MagickNextImage(pw.get()) != MagickFalse) {
-        MagickSetImageFilename(pw.get(), path ? path : "");
-        Image* image = GetImageFromMagickWand(pw.get());
-        if (image && image->directory) {
-            image->directory = DestroyString(image->directory);
+    if (restricted) {
+        // the images get the file's name
+        for (Image* image = list.images; image; image = GetNextImageInList(image)) {
+            CopyMagickString(image->filename, src.path ? src.path : "", MagickPathExtent);
         }
+    }
+    // the wand gets the first image, and the others are moved into its list
+    MagickWandHolder pw(NewMagickWandFromImage(list.images), DestroyMagickWand);
+    Image* first = pw ? GetImageFromMagickWand(pw.get()) : nullptr;
+    if (!first) {
+        xsink->raiseException("IMAGEMAGICK-ERROR", "cannot allocate a wand for the images read");
+        return nullptr;
+    }
+    DestroyImage(RemoveFirstImageFromList(&list.images));
+    if (list.images) {
+        AppendImageToList(&first, list.images);
+        list.images = nullptr;
     }
     MagickResetIterator(pw.get());
     return pw.release();
 }
 
-//! returns a new wand with the file decoded for restricted calling code, or nullptr if an exception was raised
-/** The file is read into memory first, so its format is decided on the bytes that are decoded
-*/
-static MagickWand* readPathForRestricted(const char* path, bool ping, ExceptionSink* xsink) {
+//! reads a file; for restricted calling code, its data is read into memory first, so its format is decided on the
+//! bytes that are decoded
+static MagickWand* readImageFile(const char* path, bool restricted, bool ping, ImageMonitor& monitor,
+        const char* context, ExceptionSink* xsink) {
+    if (!restricted) {
+        return readImages({nullptr, 0, nullptr, path}, false, ping, monitor, context, xsink);
+    }
     std::vector<unsigned char> buf;
     if (readRegularFile(path, buf, xsink)) {
         return nullptr;
     }
-    return decodeForRestricted(buf.data(), buf.size(), nullptr, path, ping, xsink);
+    return readImages({buf.data(), buf.size(), nullptr, path}, true, ping, monitor, context, xsink);
 }
 
 //! returns the information of the image in the given wand
@@ -185,6 +283,12 @@ static QoreHashNode* makeImageInfo(MagickWand* pw, ExceptionSink* xsink) {
     return h.release();
 }
 
+//! returns the information of a pinged image, or nullptr if an exception was raised
+static QoreHashNode* pingInfo(MagickWand* pw, ImageMonitor& monitor, ExceptionSink* xsink) {
+    ReferenceHolder<QoreHashNode> h(makeImageInfo(pw, xsink), xsink);
+    return monitor.check(xsink) || *xsink ? nullptr : h.release();
+}
+
 //! checks a path that a method reads or writes; returns 0 if it can be used, -1 if an exception was raised
 /** @param restricted set to true if the calling code is restricted from formats (callerRestrictsFormats())
 */
@@ -213,14 +317,14 @@ static bool restrictedCaller() {
 }
 
 int QoreMagickImage::addImages(MagickWand* pw, ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     if (MagickAddImage(wand, pw) == MagickFalse) {
         if (!checkMagickError(wand, "error adding the images read", xsink)) {
             xsink->raiseException("IMAGEMAGICK-ERROR", "error adding the images read");
         }
         return -1;
     }
-    rebindImageProgressMonitors();
+    monitor.attach(wand);
     return 0;
 }
 
@@ -294,62 +398,18 @@ int QoreMagickImage::checkOutputFormat(const char* path, bool all, ExceptionSink
 
 QoreMagickImage::QoreMagickImage(const char* path, ExceptionSink* xsink) : wand(NewMagickWand()) {
     setupProgressMonitor();
-    bool restricted;
-    if (checkPath(path, QSEC_READ, restricted, xsink)) {
-        return;
-    }
-    // Check for I/O interrupt before file operation
-    if (qore_check_cancel(xsink, "reading image file")) {
-        return;
-    }
-    if (restricted) {
-        // the format is decided on the file's data before it is decoded (module-imagemagick#13)
-        MagickWandHolder pw(readPathForRestricted(path, false, xsink), DestroyMagickWand);
-        if (pw) {
-            addImages(pw.get(), xsink);
-        }
-        return;
-    }
-    checkOpResult(MagickReadImage(wand, path), "error reading image file", xsink);
+    readFile(path, xsink);
 }
 
 QoreMagickImage::QoreMagickImage(const BinaryNode* data, ExceptionSink* xsink) : wand(NewMagickWand()) {
     setupProgressMonitor();
-    // Check for I/O interrupt before blob read operation
-    if (qore_check_cancel(xsink, "reading image from binary data")) {
-        return;
-    }
-    if (restrictedCaller()) {
-        // the format is decided on the data before it is decoded (module-imagemagick#13)
-        MagickWandHolder pw(decodeForRestricted(data->getPtr(), data->size(), nullptr, nullptr, false, xsink),
-            DestroyMagickWand);
-        if (pw) {
-            addImages(pw.get(), xsink);
-        }
-        return;
-    }
-    checkOpResult(MagickReadImageBlob(wand, data->getPtr(), data->size()), "error reading image from binary data", xsink);
+    readData(data, xsink);
 }
 
 QoreMagickImage::QoreMagickImage(const BinaryNode* data, const char* format,
                                  ExceptionSink* xsink) : wand(NewMagickWand()) {
     setupProgressMonitor();
-    // Check for I/O interrupt before blob read operation
-    if (qore_check_cancel(xsink, "reading image from binary data with format")) {
-        return;
-    }
-    if (restrictedCaller()) {
-        // a format that ImageMagick decodes with an external program or whose data names other files is refused
-        // (module-imagemagick#8, #13)
-        MagickWandHolder pw(decodeForRestricted(data->getPtr(), data->size(), format, nullptr, false, xsink),
-            DestroyMagickWand);
-        if (pw) {
-            addImages(pw.get(), xsink);
-        }
-        return;
-    }
-    MagickSetFormat(wand, format);
-    checkOpResult(MagickReadImageBlob(wand, data->getPtr(), data->size()), "error reading image from binary data with format", xsink);
+    readDataWithFormat(data, format, xsink);
 }
 
 QoreMagickImage::QoreMagickImage(size_t width, size_t height, const char* background,
@@ -360,12 +420,27 @@ QoreMagickImage::QoreMagickImage(size_t width, size_t height, const char* backgr
 }
 
 QoreMagickImage::QoreMagickImage(const QoreMagickImage& old,
-                                 ExceptionSink* xsink) : wand(CloneMagickWand(old.wand)) {
+                                 ExceptionSink* xsink) : wand(old.cloneWand()) {
     if (!wand) {
         xsink->raiseException("IMAGEMAGICK-ERROR", "failed to clone MagickWand");
     } else {
         setupProgressMonitor();
     }
+}
+
+MagickWand* QoreMagickImage::cloneWand() const {
+    AutoLocker al(lock);
+    return CloneMagickWand(wand);
+}
+
+MagickWand* QoreMagickImage::cloneSource(const QoreMagickImage& source, ExceptionSink* xsink) {
+    MagickWand* rv = source.cloneWand();
+    if (!rv) {
+        xsink->raiseException("IMAGEMAGICK-ERROR", "failed to clone MagickWand");
+        return nullptr;
+    }
+    monitor.attach(rv);
+    return rv;
 }
 
 QoreMagickImage::~QoreMagickImage() {
@@ -385,71 +460,33 @@ void QoreMagickImage::readFile(const char* path, ExceptionSink* xsink) {
     if (qore_check_cancel(xsink, "reading image file")) {
         return;
     }
-    if (restricted) {
-        // the format is decided on the file's data before it is decoded (module-imagemagick#13)
-        MagickWandHolder pw(readPathForRestricted(path, false, xsink), DestroyMagickWand);
-        if (pw) {
-            addImages(pw.get(), xsink);
-        }
-        return;
+    ImageMonitor read_monitor;
+    MagickWandHolder pw(readImageFile(path, restricted, false, read_monitor, "error reading image file", xsink),
+        DestroyMagickWand);
+    if (pw) {
+        addImages(pw.get(), xsink);
     }
-    QoreAutoRWWriteLocker al(rwlock);
-    checkOpResult(MagickReadImage(wand, path), "error reading image file", xsink);
 }
 
 void QoreMagickImage::readData(const BinaryNode* data, ExceptionSink* xsink) {
-    // Check for I/O interrupt before blob read operation
-    if (qore_check_cancel(xsink, "reading image from binary data")) {
-        return;
-    }
-    if (restrictedCaller()) {
-        // the format is decided on the data before it is decoded (module-imagemagick#13)
-        MagickWandHolder pw(decodeForRestricted(data->getPtr(), data->size(), nullptr, nullptr, false, xsink),
-            DestroyMagickWand);
-        if (pw) {
-            addImages(pw.get(), xsink);
-        }
-        return;
-    }
-    // the data is decoded in a new wand and its images are added: a wand keeps the format of the data that it read
-    // last, so data read into this wand after data in a format that names other files (such as MVG) would be decoded
-    // in that format and read the files that it names (module-imagemagick#10)
-    MagickWandHolder pw(NewMagickWand(), DestroyMagickWand);
-    if (!pw) {
-        xsink->raiseException("IMAGEMAGICK-ERROR", "cannot allocate a wand to read the image data");
-        return;
-    }
-    if (MagickReadImageBlob(pw.get(), data->getPtr(), data->size()) == MagickFalse) {
-        if (!checkMagickError(pw.get(), "error reading image from binary data", xsink)) {
-            xsink->raiseException("IMAGEMAGICK-ERROR", "error reading image from binary data");
-        }
-        return;
-    }
-    QoreAutoRWWriteLocker al(rwlock);
-    if (checkOpResult(MagickAddImage(wand, pw.get()), "error adding the images read from binary data", xsink)) {
-        rebindImageProgressMonitors();
-    }
+    readDataWithFormat(data, nullptr, xsink);
 }
 
 void QoreMagickImage::readDataWithFormat(const BinaryNode* data, const char* format,
                                          ExceptionSink* xsink) {
     // Check for I/O interrupt before blob read operation
-    if (qore_check_cancel(xsink, "reading image from binary data with format")) {
+    if (qore_check_cancel(xsink, "reading image from binary data")) {
         return;
     }
-    if (restrictedCaller()) {
-        // a format that ImageMagick decodes with an external program or whose data names other files is refused
-        // (module-imagemagick#8, #13)
-        MagickWandHolder pw(decodeForRestricted(data->getPtr(), data->size(), format, nullptr, false, xsink),
-            DestroyMagickWand);
-        if (pw) {
-            addImages(pw.get(), xsink);
-        }
-        return;
+    // for restricted code, a format that ImageMagick decodes with an external program or whose data names other files
+    // is refused (module-imagemagick#8, #13)
+    ImageMonitor read_monitor;
+    MagickWandHolder pw(readImages({data->getPtr() ? data->getPtr() : "", data->size(), format, nullptr},
+        restrictedCaller(), false, read_monitor, format ? "error reading image from binary data with format"
+        : "error reading image from binary data", xsink), DestroyMagickWand);
+    if (pw) {
+        addImages(pw.get(), xsink);
     }
-    QoreAutoRWWriteLocker al(rwlock);
-    MagickSetFormat(wand, format);
-    checkOpResult(MagickReadImageBlob(wand, data->getPtr(), data->size()), "error reading image from binary data with format", xsink);
 }
 
 QoreHashNode* QoreMagickImage::pingFile(const char* path, ExceptionSink* xsink) {
@@ -461,42 +498,20 @@ QoreHashNode* QoreMagickImage::pingFile(const char* path, ExceptionSink* xsink) 
     if (qore_check_cancel(xsink, "pinging image file")) {
         return nullptr;
     }
-    if (restricted) {
-        // the format is decided on the file's data before it is pinged (module-imagemagick#13)
-        MagickWandHolder pw(readPathForRestricted(path, true, xsink), DestroyMagickWand);
-        return pw ? makeImageInfo(pw.get(), xsink) : nullptr;
-    }
-    QoreAutoRWWriteLocker al(rwlock);
-    MagickWandHolder pw(NewMagickWand(), DestroyMagickWand);
-    if (!pw) {
-        xsink->raiseException("IMAGEMAGICK-ERROR", "cannot allocate a wand to ping the image file");
-        return nullptr;
-    }
-    if (MagickPingImage(pw.get(), path) == MagickFalse) {
-        checkMagickError(pw.get(), "error pinging image file", xsink);
-        return nullptr;
-    }
-    return makeImageInfo(pw.get(), xsink);
+    ImageMonitor ping_monitor;
+    MagickWandHolder pw(readImageFile(path, restricted, true, ping_monitor, "error pinging image file", xsink),
+        DestroyMagickWand);
+    return pw ? pingInfo(pw.get(), ping_monitor, xsink) : nullptr;
 }
 
 QoreHashNode* QoreMagickImage::pingData(const BinaryNode* data, ExceptionSink* xsink) {
-    if (restrictedCaller()) {
-        // the format is decided on the data before it is pinged (module-imagemagick#13)
-        MagickWandHolder pw(decodeForRestricted(data->getPtr(), data->size(), nullptr, nullptr, true, xsink),
-            DestroyMagickWand);
-        return pw ? makeImageInfo(pw.get(), xsink) : nullptr;
-    }
-    QoreAutoRWWriteLocker al(rwlock);
-    MagickWandHolder pw(NewMagickWand(), DestroyMagickWand);
-    if (!pw) {
-        xsink->raiseException("IMAGEMAGICK-ERROR", "cannot allocate a wand to ping the image data");
+    if (qore_check_cancel(xsink, "pinging image data")) {
         return nullptr;
     }
-    if (MagickPingImageBlob(pw.get(), data->getPtr(), data->size()) == MagickFalse) {
-        checkMagickError(pw.get(), "error pinging image data", xsink);
-        return nullptr;
-    }
-    return makeImageInfo(pw.get(), xsink);
+    ImageMonitor ping_monitor;
+    MagickWandHolder pw(readImages({data->getPtr() ? data->getPtr() : "", data->size(), nullptr, nullptr},
+        restrictedCaller(), true, ping_monitor, "error pinging image data", xsink), DestroyMagickWand);
+    return pw ? pingInfo(pw.get(), ping_monitor, xsink) : nullptr;
 }
 
 void QoreMagickImage::writeFile(const char* path, ExceptionSink* xsink) {
@@ -508,7 +523,7 @@ void QoreMagickImage::writeFile(const char* path, ExceptionSink* xsink) {
     if (qore_check_cancel(xsink, "writing image file")) {
         return;
     }
-    QoreAutoRWReadLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     // an output format that ImageMagick writes with an external program (module-imagemagick#13)
     if (restricted && checkOutputFormat(path, false, xsink)) {
         return;
@@ -525,7 +540,7 @@ void QoreMagickImage::writeFiles(const char* path, bool adjoin, ExceptionSink* x
     if (qore_check_cancel(xsink, "writing image files")) {
         return;
     }
-    QoreAutoRWReadLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     // an output format that ImageMagick writes with an external program (module-imagemagick#13)
     if (restricted && checkOutputFormat(path, true, xsink)) {
         return;
@@ -534,7 +549,7 @@ void QoreMagickImage::writeFiles(const char* path, bool adjoin, ExceptionSink* x
 }
 
 BinaryNode* QoreMagickImage::toData(ExceptionSink* xsink) {
-    QoreAutoRWReadLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     // an output format that ImageMagick writes with an external program (module-imagemagick#13)
     if (restrictedCaller() && checkOutputFormat(nullptr, false, xsink)) {
         return nullptr;
@@ -542,12 +557,12 @@ BinaryNode* QoreMagickImage::toData(ExceptionSink* xsink) {
     size_t length;
     unsigned char* data = MagickGetImageBlob(wand, &length);
     if (!data) {
-        if (!checkInterrupted(xsink)) {
+        if (!checkStopped(xsink)) {
             checkMagickError(wand, "error getting image data", xsink);
         }
         return nullptr;
     }
-    if (checkInterrupted(xsink)) {
+    if (checkStopped(xsink)) {
         MagickRelinquishMemory(data);
         return nullptr;
     }
@@ -558,7 +573,7 @@ BinaryNode* QoreMagickImage::toData(ExceptionSink* xsink) {
 }
 
 BinaryNode* QoreMagickImage::toDataWithFormat(const char* format, ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     // Save current format
     char* old_format = MagickGetImageFormat(wand);
     MagickSetImageFormat(wand, format);
@@ -573,12 +588,12 @@ BinaryNode* QoreMagickImage::toDataWithFormat(const char* format, ExceptionSink*
         MagickRelinquishMemory(old_format);
     }
     if (!data) {
-        if (!*xsink && !checkInterrupted(xsink)) {
+        if (!*xsink && !checkStopped(xsink)) {
             checkMagickError(wand, "error getting image data in format", xsink);
         }
         return nullptr;
     }
-    if (checkInterrupted(xsink)) {
+    if (checkStopped(xsink)) {
         MagickRelinquishMemory(data);
         return nullptr;
     }
@@ -591,17 +606,17 @@ BinaryNode* QoreMagickImage::toDataWithFormat(const char* format, ExceptionSink*
 // --- Info/Metadata ---
 
 int64 QoreMagickImage::getWidth(ExceptionSink* xsink) {
-    QoreAutoRWReadLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     return static_cast<int64>(MagickGetImageWidth(wand));
 }
 
 int64 QoreMagickImage::getHeight(ExceptionSink* xsink) {
-    QoreAutoRWReadLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     return static_cast<int64>(MagickGetImageHeight(wand));
 }
 
 QoreStringNode* QoreMagickImage::getFormat(ExceptionSink* xsink) {
-    QoreAutoRWReadLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     char* fmt = MagickGetImageFormat(wand);
     QoreStringNode* rv = new QoreStringNode(fmt ? fmt : "");
     if (fmt) {
@@ -611,27 +626,27 @@ QoreStringNode* QoreMagickImage::getFormat(ExceptionSink* xsink) {
 }
 
 void QoreMagickImage::setFormat(const char* format, ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     checkOpResult(MagickSetImageFormat(wand, format), "error setting image format", xsink);
 }
 
 int64 QoreMagickImage::getDepth(ExceptionSink* xsink) {
-    QoreAutoRWReadLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     return static_cast<int64>(MagickGetImageDepth(wand));
 }
 
 void QoreMagickImage::setDepth(int64 depth, ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     checkOpResult(MagickSetImageDepth(wand, static_cast<size_t>(depth)), "error setting image depth", xsink);
 }
 
 QoreStringNode* QoreMagickImage::getColorspace(ExceptionSink* xsink) {
-    QoreAutoRWReadLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     return new QoreStringNode(colorspaceTypeToString(MagickGetImageColorspace(wand)));
 }
 
 void QoreMagickImage::setColorspace(const char* cs, ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     ColorspaceType cst = stringToColorspaceType(cs, xsink);
     if (*xsink) {
         return;
@@ -640,12 +655,13 @@ void QoreMagickImage::setColorspace(const char* cs, ExceptionSink* xsink) {
 }
 
 QoreStringNode* QoreMagickImage::getImageType(ExceptionSink* xsink) {
-    QoreAutoRWReadLocker al(rwlock);
-    return new QoreStringNode(imageTypeToString(MagickGetImageType(wand)));
+    ImageCallLocker al(lock, monitor);
+    SimpleRefHolder<QoreStringNode> rv(new QoreStringNode(imageTypeToString(MagickGetImageType(wand))));
+    return checkStopped(xsink) ? nullptr : rv.release();
 }
 
 QoreHashNode* QoreMagickImage::getResolution(ExceptionSink* xsink) {
-    QoreAutoRWReadLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     double x, y;
     MagickGetImageResolution(wand, &x, &y);
     ReferenceHolder<QoreHashNode> h(new QoreHashNode(hashdeclImageResolutionInfo, xsink), xsink);
@@ -655,37 +671,43 @@ QoreHashNode* QoreMagickImage::getResolution(ExceptionSink* xsink) {
 }
 
 void QoreMagickImage::setResolution(double x, double y, ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     checkOpResult(MagickSetImageResolution(wand, x, y), "error setting resolution", xsink);
 }
 
 int64 QoreMagickImage::getCompressionQuality(ExceptionSink* xsink) {
-    QoreAutoRWReadLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     return static_cast<int64>(MagickGetImageCompressionQuality(wand));
 }
 
 void QoreMagickImage::setCompressionQuality(int64 quality, ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     checkOpResult(MagickSetImageCompressionQuality(wand, static_cast<size_t>(quality)), "error setting compression quality", xsink);
 }
 
 QoreStringNode* QoreMagickImage::getSignature(ExceptionSink* xsink) {
-    QoreAutoRWReadLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     char* sig = MagickGetImageSignature(wand);
-    QoreStringNode* rv = new QoreStringNode(sig ? sig : "");
+    SimpleRefHolder<QoreStringNode> rv(new QoreStringNode(sig ? sig : ""));
     if (sig) {
         MagickRelinquishMemory(sig);
     }
-    return rv;
+    return checkStopped(xsink) ? nullptr : rv.release();
 }
 
 QoreStringNode* QoreMagickImage::identify(ExceptionSink* xsink) {
-    QoreAutoRWReadLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     // the verbose identification reads the images of a montage directory (module-imagemagick#13)
     if (restrictedCaller() && checkNoDirectory(xsink)) {
         return nullptr;
     }
     char* id = MagickIdentifyImage(wand);
+    if (checkStopped(xsink)) {
+        if (id) {
+            MagickRelinquishMemory(id);
+        }
+        return nullptr;
+    }
     QoreStringNode* rv = new QoreStringNode(id ? id : "");
     if (id) {
         MagickRelinquishMemory(id);
@@ -694,17 +716,18 @@ QoreStringNode* QoreMagickImage::identify(ExceptionSink* xsink) {
 }
 
 int64 QoreMagickImage::getColors(ExceptionSink* xsink) {
-    QoreAutoRWReadLocker al(rwlock);
-    return static_cast<int64>(MagickGetImageColors(wand));
+    ImageCallLocker al(lock, monitor);
+    int64 rv = static_cast<int64>(MagickGetImageColors(wand));
+    return checkStopped(xsink) ? 0 : rv;
 }
 
 int64 QoreMagickImage::getNumberImages(ExceptionSink* xsink) {
-    QoreAutoRWReadLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     return static_cast<int64>(MagickGetNumberImages(wand));
 }
 
 QoreHashNode* QoreMagickImage::getInfo(ExceptionSink* xsink) {
-    QoreAutoRWReadLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     ReferenceHolder<QoreHashNode> h(new QoreHashNode(hashdeclImageInfo, xsink), xsink);
     h->setKeyValue("width", static_cast<int64>(MagickGetImageWidth(wand)), xsink);
     h->setKeyValue("height", static_cast<int64>(MagickGetImageHeight(wand)), xsink);
@@ -730,13 +753,13 @@ QoreHashNode* QoreMagickImage::getInfo(ExceptionSink* xsink) {
     if (sig) {
         MagickRelinquishMemory(sig);
     }
-    return h.release();
+    return checkStopped(xsink) || *xsink ? nullptr : h.release();
 }
 
 // --- Properties/Profiles ---
 
 QoreStringNode* QoreMagickImage::getProperty(const char* name, ExceptionSink* xsink) {
-    QoreAutoRWReadLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     char* value = MagickGetImageProperty(wand, name);
     if (!value) {
         return nullptr;
@@ -747,7 +770,7 @@ QoreStringNode* QoreMagickImage::getProperty(const char* name, ExceptionSink* xs
 }
 
 QoreHashNode* QoreMagickImage::getProperties(const char* pattern, ExceptionSink* xsink) {
-    QoreAutoRWReadLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     size_t count;
     char** props = MagickGetImageProperties(wand, pattern, &count);
     if (!props) {
@@ -767,17 +790,17 @@ QoreHashNode* QoreMagickImage::getProperties(const char* pattern, ExceptionSink*
 }
 
 void QoreMagickImage::setProperty(const char* name, const char* value, ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     checkOpResult(MagickSetImageProperty(wand, name, value), "error setting image property", xsink);
 }
 
 void QoreMagickImage::deleteProperty(const char* name, ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     checkOpResult(MagickDeleteImageProperty(wand, name), "error deleting image property", xsink);
 }
 
 BinaryNode* QoreMagickImage::getProfile(const char* name, ExceptionSink* xsink) {
-    QoreAutoRWReadLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     size_t length;
     unsigned char* data = MagickGetImageProfile(wand, name, &length);
     if (!data) {
@@ -790,12 +813,12 @@ BinaryNode* QoreMagickImage::getProfile(const char* name, ExceptionSink* xsink) 
 }
 
 void QoreMagickImage::setProfile(const char* name, const BinaryNode* data, ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     checkOpResult(MagickSetImageProfile(wand, name, data->getPtr(), data->size()), "error setting image profile", xsink);
 }
 
 QoreListNode* QoreMagickImage::getProfileNames(ExceptionSink* xsink) {
-    QoreAutoRWReadLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     size_t count;
     char** profiles = MagickGetImageProfiles(wand, "*", &count);
     if (!profiles) {
@@ -811,14 +834,14 @@ QoreListNode* QoreMagickImage::getProfileNames(ExceptionSink* xsink) {
 }
 
 void QoreMagickImage::strip(ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     checkOpResult(MagickStripImage(wand), "error stripping image", xsink);
 }
 
 // --- Resize ---
 
 void QoreMagickImage::resize(int64 width, int64 height, const char* filter, ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     FilterType ft = stringToFilterType(filter, xsink);
     if (*xsink) {
         return;
@@ -828,27 +851,27 @@ void QoreMagickImage::resize(int64 width, int64 height, const char* filter, Exce
 }
 
 void QoreMagickImage::scale(int64 width, int64 height, ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     checkOpResult(MagickScaleImage(wand, static_cast<size_t>(width), static_cast<size_t>(height)), "error scaling image", xsink);
 }
 
 void QoreMagickImage::thumbnail(int64 width, int64 height, ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     checkOpResult(MagickThumbnailImage(wand, static_cast<size_t>(width), static_cast<size_t>(height)), "error creating thumbnail", xsink);
 }
 
 void QoreMagickImage::adaptiveResize(int64 width, int64 height, ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     checkOpResult(MagickAdaptiveResizeImage(wand, static_cast<size_t>(width), static_cast<size_t>(height)), "error adaptive resizing image", xsink);
 }
 
 void QoreMagickImage::sample(int64 width, int64 height, ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     checkOpResult(MagickSampleImage(wand, static_cast<size_t>(width), static_cast<size_t>(height)), "error sampling image", xsink);
 }
 
 void QoreMagickImage::resample(double x_res, double y_res, const char* filter, ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     FilterType ft = stringToFilterType(filter, xsink);
     if (*xsink) {
         return;
@@ -858,7 +881,7 @@ void QoreMagickImage::resample(double x_res, double y_res, const char* filter, E
 
 void QoreMagickImage::liquidRescale(int64 width, int64 height, double delta_x, double rigidity,
                                     ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     checkOpResult(MagickLiquidRescaleImage(wand, static_cast<size_t>(width), static_cast<size_t>(height),
                                  delta_x, rigidity), "error liquid rescaling image", xsink);
 }
@@ -866,35 +889,35 @@ void QoreMagickImage::liquidRescale(int64 width, int64 height, double delta_x, d
 // --- Crop ---
 
 void QoreMagickImage::crop(int64 width, int64 height, int64 x, int64 y, ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     checkOpResult(MagickCropImage(wand, static_cast<size_t>(width), static_cast<size_t>(height),
                         static_cast<ssize_t>(x), static_cast<ssize_t>(y)), "error cropping image", xsink);
 }
 
 void QoreMagickImage::trim(double fuzz, ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     checkOpResult(MagickTrimImage(wand, fuzz), "error trimming image", xsink);
 }
 
 void QoreMagickImage::extent(int64 width, int64 height, int64 x, int64 y, ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     checkOpResult(MagickExtentImage(wand, static_cast<size_t>(width), static_cast<size_t>(height),
                           static_cast<ssize_t>(x), static_cast<ssize_t>(y)), "error extending image", xsink);
 }
 
 void QoreMagickImage::chop(int64 width, int64 height, int64 x, int64 y, ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     checkOpResult(MagickChopImage(wand, static_cast<size_t>(width), static_cast<size_t>(height),
                         static_cast<ssize_t>(x), static_cast<ssize_t>(y)), "error chopping image", xsink);
 }
 
 void QoreMagickImage::shave(int64 columns, int64 rows, ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     checkOpResult(MagickShaveImage(wand, static_cast<size_t>(columns), static_cast<size_t>(rows)), "error shaving image", xsink);
 }
 
 void QoreMagickImage::splice(int64 width, int64 height, int64 x, int64 y, ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     checkOpResult(MagickSpliceImage(wand, static_cast<size_t>(width), static_cast<size_t>(height),
                           static_cast<ssize_t>(x), static_cast<ssize_t>(y)), "error splicing image", xsink);
 }
@@ -902,173 +925,173 @@ void QoreMagickImage::splice(int64 width, int64 height, int64 x, int64 y, Except
 // --- Transform ---
 
 void QoreMagickImage::rotate(double degrees, const char* background, ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     PixelWandHelper pw(background);
     checkOpResult(MagickRotateImage(wand, pw, degrees), "error rotating image", xsink);
 }
 
 void QoreMagickImage::flip(ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     checkOpResult(MagickFlipImage(wand), "error flipping image", xsink);
 }
 
 void QoreMagickImage::flop(ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     checkOpResult(MagickFlopImage(wand), "error flopping image", xsink);
 }
 
 void QoreMagickImage::transpose(ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     checkOpResult(MagickTransposeImage(wand), "error transposing image", xsink);
 }
 
 void QoreMagickImage::transverse(ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     checkOpResult(MagickTransverseImage(wand), "error transversing image", xsink);
 }
 
 void QoreMagickImage::shear(double x, double y, const char* background, ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     PixelWandHelper pw(background);
     checkOpResult(MagickShearImage(wand, pw, x, y), "error shearing image", xsink);
 }
 
 void QoreMagickImage::deskew(double threshold, ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     checkOpResult(MagickDeskewImage(wand, threshold), "error deskewing image", xsink);
 }
 
 void QoreMagickImage::autoOrient(ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     checkOpResult(MagickAutoOrientImage(wand), "error auto-orienting image", xsink);
 }
 
 // --- Blur/Sharpen ---
 
 void QoreMagickImage::blur(double radius, double sigma, ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     checkOpResult(MagickBlurImage(wand, radius, sigma), "error blurring image", xsink);
 }
 
 void QoreMagickImage::gaussianBlur(double radius, double sigma, ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     checkOpResult(MagickGaussianBlurImage(wand, radius, sigma), "error gaussian blurring image", xsink);
 }
 
 void QoreMagickImage::adaptiveBlur(double radius, double sigma, ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     checkOpResult(MagickAdaptiveBlurImage(wand, radius, sigma), "error adaptive blurring image", xsink);
 }
 
 void QoreMagickImage::sharpen(double radius, double sigma, ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     checkOpResult(MagickSharpenImage(wand, radius, sigma), "error sharpening image", xsink);
 }
 
 void QoreMagickImage::adaptiveSharpen(double radius, double sigma, ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     checkOpResult(MagickAdaptiveSharpenImage(wand, radius, sigma), "error adaptive sharpening image", xsink);
 }
 
 void QoreMagickImage::unsharpMask(double radius, double sigma, double gain, double threshold,
                                   ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     checkOpResult(MagickUnsharpMaskImage(wand, radius, sigma, gain, threshold), "error unsharp masking image", xsink);
 }
 
 void QoreMagickImage::motionBlur(double radius, double sigma, double angle, ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     checkOpResult(MagickMotionBlurImage(wand, radius, sigma, angle), "error motion blurring image", xsink);
 }
 
 void QoreMagickImage::selectiveBlur(double radius, double sigma, double threshold,
                                     ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     checkOpResult(MagickSelectiveBlurImage(wand, radius, sigma, threshold), "error selective blurring image", xsink);
 }
 
 void QoreMagickImage::rotationalBlur(double angle, ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     checkOpResult(MagickRotationalBlurImage(wand, angle), "error rotational blurring image", xsink);
 }
 
 // --- Color ---
 
 void QoreMagickImage::brightnessContrast(double brightness, double contrast, ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     checkOpResult(MagickBrightnessContrastImage(wand, brightness, contrast), "error adjusting brightness/contrast", xsink);
 }
 
 void QoreMagickImage::gamma(double value, ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     checkOpResult(MagickGammaImage(wand, value), "error adjusting gamma", xsink);
 }
 
 void QoreMagickImage::level(double black, double gamma_val, double white, ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     checkOpResult(MagickLevelImage(wand, black, gamma_val, white), "error adjusting levels", xsink);
 }
 
 void QoreMagickImage::modulate(double brightness, double saturation, double hue,
                                ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     checkOpResult(MagickModulateImage(wand, brightness, saturation, hue), "error modulating image", xsink);
 }
 
 void QoreMagickImage::negate(bool gray_only, ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     checkOpResult(MagickNegateImage(wand, gray_only ? MagickTrue : MagickFalse), "error negating image", xsink);
 }
 
 void QoreMagickImage::normalize(ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     checkOpResult(MagickNormalizeImage(wand), "error normalizing image", xsink);
 }
 
 void QoreMagickImage::equalize(ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     checkOpResult(MagickEqualizeImage(wand), "error equalizing image", xsink);
 }
 
 void QoreMagickImage::autoGamma(ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     checkOpResult(MagickAutoGammaImage(wand), "error auto gamma", xsink);
 }
 
 void QoreMagickImage::autoLevel(ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     checkOpResult(MagickAutoLevelImage(wand), "error auto level", xsink);
 }
 
 void QoreMagickImage::sigmoidalContrast(bool sharpen_flag, double strength, double midpoint,
                                         ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     checkOpResult(MagickSigmoidalContrastImage(wand, sharpen_flag ? MagickTrue : MagickFalse,
                                      strength, midpoint), "error adjusting sigmoidal contrast", xsink);
 }
 
 void QoreMagickImage::contrastStretch(double black, double white, ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     checkOpResult(MagickContrastStretchImage(wand, black, white), "error stretching contrast", xsink);
 }
 
 void QoreMagickImage::linearStretch(double black, double white, ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     checkOpResult(MagickLinearStretchImage(wand, black, white), "error linear stretching", xsink);
 }
 
 void QoreMagickImage::enhance(ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     checkOpResult(MagickEnhanceImage(wand), "error enhancing image", xsink);
 }
 
 void QoreMagickImage::whiteBalance(ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     checkOpResult(MagickWhiteBalanceImage(wand), "error white balancing image", xsink);
 }
 
 void QoreMagickImage::transformColorspace(const char* cs, ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     ColorspaceType cst = stringToColorspaceType(cs, xsink);
     if (*xsink) {
         return;
@@ -1079,91 +1102,91 @@ void QoreMagickImage::transformColorspace(const char* cs, ExceptionSink* xsink) 
 // --- Effects ---
 
 void QoreMagickImage::charcoal(double radius, double sigma, ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     checkOpResult(MagickCharcoalImage(wand, radius, sigma), "error applying charcoal effect", xsink);
 }
 
 void QoreMagickImage::edge(double radius, ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     checkOpResult(MagickEdgeImage(wand, radius), "error applying edge effect", xsink);
 }
 
 void QoreMagickImage::emboss(double radius, double sigma, ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     checkOpResult(MagickEmbossImage(wand, radius, sigma), "error applying emboss effect", xsink);
 }
 
 void QoreMagickImage::oilPaint(double radius, double sigma, ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     checkOpResult(MagickOilPaintImage(wand, radius, sigma), "error applying oil paint effect", xsink);
 }
 
 void QoreMagickImage::sketch(double radius, double sigma, double angle, ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     checkOpResult(MagickSketchImage(wand, radius, sigma, angle), "error applying sketch effect", xsink);
 }
 
 void QoreMagickImage::solarize(double threshold, ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     checkOpResult(MagickSolarizeImage(wand, threshold), "error solarizing image", xsink);
 }
 
 void QoreMagickImage::sepiaTone(double threshold, ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     checkOpResult(MagickSepiaToneImage(wand, threshold), "error applying sepia tone", xsink);
 }
 
 void QoreMagickImage::vignette(double radius, double sigma, int64 x, int64 y,
                                ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     checkOpResult(MagickVignetteImage(wand, radius, sigma, static_cast<ssize_t>(x),
                             static_cast<ssize_t>(y)), "error applying vignette", xsink);
 }
 
 void QoreMagickImage::shadow(double alpha, double sigma, int64 x, int64 y, ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     checkOpResult(MagickShadowImage(wand, alpha, sigma, static_cast<ssize_t>(x),
                           static_cast<ssize_t>(y)), "error applying shadow", xsink);
 }
 
 void QoreMagickImage::shade(bool gray, double azimuth, double elevation, ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     checkOpResult(MagickShadeImage(wand, gray ? MagickTrue : MagickFalse, azimuth, elevation), "error applying shade", xsink);
 }
 
 void QoreMagickImage::wave(double amplitude, double wavelength, ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     checkOpResult(MagickWaveImage(wand, amplitude, wavelength, BilinearInterpolatePixel), "error applying wave", xsink);
 }
 
 void QoreMagickImage::swirl(double degrees, ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     checkOpResult(MagickSwirlImage(wand, degrees, BilinearInterpolatePixel), "error applying swirl", xsink);
 }
 
 void QoreMagickImage::implode(double amount, ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     checkOpResult(MagickImplodeImage(wand, amount, BilinearInterpolatePixel), "error applying implode", xsink);
 }
 
 void QoreMagickImage::despeckle(ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     checkOpResult(MagickDespeckleImage(wand), "error despeckling image", xsink);
 }
 
 void QoreMagickImage::posterize(int64 levels, bool dither, ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     checkOpResult(MagickPosterizeImage(wand, static_cast<size_t>(levels),
                              dither ? RiemersmaDitherMethod : NoDitherMethod), "error posterizing image", xsink);
 }
 
 void QoreMagickImage::threshold(double value, ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     checkOpResult(MagickThresholdImage(wand, value), "error thresholding image", xsink);
 }
 
 void QoreMagickImage::addNoise(const char* noise_type, double attenuate, ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     NoiseType nt = stringToNoiseType(noise_type, xsink);
     if (*xsink) {
         return;
@@ -1172,12 +1195,12 @@ void QoreMagickImage::addNoise(const char* noise_type, double attenuate, Excepti
 }
 
 void QoreMagickImage::blueShift(double factor, ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     checkOpResult(MagickBlueShiftImage(wand, factor), "error blue shifting image", xsink);
 }
 
 void QoreMagickImage::reduceNoise(double radius, ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
 #ifdef HAVE_MAGICK_REDUCE_NOISE_IMAGE
     checkOpResult(MagickReduceNoiseImage(wand, radius), "error reducing noise", xsink);
 #else
@@ -1188,7 +1211,7 @@ void QoreMagickImage::reduceNoise(double radius, ExceptionSink* xsink) {
 }
 
 void QoreMagickImage::waveletDenoise(double threshold, double softness, ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     checkOpResult(MagickWaveletDenoiseImage(wand, threshold, softness), "error wavelet denoising", xsink);
 }
 
@@ -1196,18 +1219,26 @@ void QoreMagickImage::waveletDenoise(double threshold, double softness, Exceptio
 
 void QoreMagickImage::composite(QoreMagickImage* source, const char* op, int64 x, int64 y,
                                 ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    MagickWandHolder pw(cloneSource(*source, xsink), DestroyMagickWand);
+    if (!pw) {
+        return;
+    }
+    ImageCallLocker al(lock, monitor);
     CompositeOperator cop = stringToCompositeOp(op, xsink);
     if (*xsink) {
         return;
     }
-    checkOpResult(MagickCompositeImage(wand, source->getWand(), cop, MagickTrue,
+    checkOpResult(MagickCompositeImage(wand, pw.get(), cop, MagickTrue,
                              static_cast<ssize_t>(x), static_cast<ssize_t>(y)), "error compositing image", xsink);
 }
 
 void QoreMagickImage::compositeGravity(QoreMagickImage* source, const char* op,
                                        const char* gravity, ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    MagickWandHolder pw(cloneSource(*source, xsink), DestroyMagickWand);
+    if (!pw) {
+        return;
+    }
+    ImageCallLocker al(lock, monitor);
     CompositeOperator cop = stringToCompositeOp(op, xsink);
     if (*xsink) {
         return;
@@ -1216,7 +1247,7 @@ void QoreMagickImage::compositeGravity(QoreMagickImage* source, const char* op,
     if (*xsink) {
         return;
     }
-    checkOpResult(MagickCompositeImageGravity(wand, source->getWand(), cop, gt), "error compositing image with gravity", xsink);
+    checkOpResult(MagickCompositeImageGravity(wand, pw.get(), cop, gt), "error compositing image with gravity", xsink);
 }
 
 // --- Drawing ---
@@ -1229,7 +1260,7 @@ void QoreMagickImage::annotate(const char* text, double x, double y, double angl
     if (checkFontRenderer(font, true, xsink) || checkFontAccess(font, xsink)) {
         return;
     }
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     DrawingWand* dw = NewDrawingWand();
     if (font && font[0]) {
         DrawSetFont(dw, font);
@@ -1271,12 +1302,12 @@ void QoreMagickImage::draw(DrawingWand* dw, ExceptionSink* xsink) {
             return;
         }
     }
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     checkOpResult(MagickDrawImage(wand, dw), "error drawing on image", xsink);
 }
 
 void QoreMagickImage::border(const char* color, int64 width, int64 height, ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     PixelWandHelper pw(color);
     checkOpResult(MagickBorderImage(wand, pw, static_cast<size_t>(width), static_cast<size_t>(height),
                           OverCompositeOp), "error adding border", xsink);
@@ -1284,7 +1315,7 @@ void QoreMagickImage::border(const char* color, int64 width, int64 height, Excep
 
 void QoreMagickImage::frame(const char* color, int64 width, int64 height, int64 inner_bevel,
                             int64 outer_bevel, ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     PixelWandHelper pw(color);
     checkOpResult(MagickFrameImage(wand, pw, static_cast<size_t>(width), static_cast<size_t>(height),
                          static_cast<ssize_t>(inner_bevel), static_cast<ssize_t>(outer_bevel),
@@ -1294,44 +1325,44 @@ void QoreMagickImage::frame(const char* color, int64 width, int64 height, int64 
 // --- Multi-image ---
 
 bool QoreMagickImage::hasNextImage(ExceptionSink* xsink) {
-    QoreAutoRWReadLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     return MagickHasNextImage(wand) == MagickTrue;
 }
 
 bool QoreMagickImage::hasPreviousImage(ExceptionSink* xsink) {
-    QoreAutoRWReadLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     return MagickHasPreviousImage(wand) == MagickTrue;
 }
 
 bool QoreMagickImage::nextImage(ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     return MagickNextImage(wand) == MagickTrue;
 }
 
 bool QoreMagickImage::previousImage(ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     return MagickPreviousImage(wand) == MagickTrue;
 }
 
 void QoreMagickImage::setIteratorIndex(int64 index, ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     checkOpResult(MagickSetIteratorIndex(wand, static_cast<ssize_t>(index)), "error setting iterator index", xsink);
 }
 
 int64 QoreMagickImage::getIteratorIndex(ExceptionSink* xsink) {
-    QoreAutoRWReadLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     return static_cast<int64>(MagickGetIteratorIndex(wand));
 }
 
 void QoreMagickImage::resetIterator(ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     MagickResetIterator(wand);
 }
 
 // --- Pixel ---
 
 QoreStringNode* QoreMagickImage::getPixelColor(int64 x, int64 y, ExceptionSink* xsink) {
-    QoreAutoRWReadLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     PixelWandHelper pw;
     if (MagickGetImagePixelColor(wand, static_cast<ssize_t>(x), static_cast<ssize_t>(y),
                                  pw) == MagickFalse) {
@@ -1342,7 +1373,7 @@ QoreStringNode* QoreMagickImage::getPixelColor(int64 x, int64 y, ExceptionSink* 
 }
 
 void QoreMagickImage::setPixelColor(int64 x, int64 y, const char* color, ExceptionSink* xsink) {
-    QoreAutoRWWriteLocker al(rwlock);
+    ImageCallLocker al(lock, monitor);
     PixelWandHelper pw(color);
     checkOpResult(MagickSetImagePixelColor(wand, static_cast<ssize_t>(x), static_cast<ssize_t>(y),
                                  pw), "error setting pixel color", xsink);

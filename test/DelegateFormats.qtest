@@ -134,14 +134,9 @@ string sub to_data(string format) {
     return run(sub () { new MagickImage(4, 4, \"red\").toData(format); });
 }
 
-# identifies an image made from the given data; the montage directory must not be listed
-string sub run_identify(binary data) {
-    string rv;
-    string err = run(sub () { rv = new MagickImage(data).identify(); });
-    if (err != \"ok\") {
-        return err;
-    }
-    return rv =~ /Directory:/ ? \"directory listed\" : \"ok\";
+# returns the number of images in the given data
+int sub count_images(binary data) {
+    return new MagickImage(data).numberImages();
 }
 
 # calls a method of an object that the host created
@@ -209,6 +204,15 @@ string sub write_file(string op, string path) {
             # formats that name other files or decode embedded data in a format that they detect
             "MVG", "MSL", "SVG", "TEXT", "TXT", "INLINE", "DATA", "WPG", "TILE", "STEGANO", "SFW", "PWP", "PES",
             "WMF", "CLIP", "MASK",
+            # formats that the module's limits don't bound
+            "ORA", "MAT", "mat", "MIFF", "MNG", "JNG", "PSD", "PSB", "JP2", "JXL", "DCM", "PCX", "MPO",
+        );
+
+        #! the only formats that restricted callers can read
+        const AllowedFormats = map {$1: True}, (
+            "PNG", "PNG00", "PNG8", "PNG24", "PNG32", "PNG48", "PNG64", "JPEG", "JPG", "JPE", "JPS", "PJPEG", "GIF",
+            "GIF87", "WEBP", "TIFF", "TIF", "TIFF64", "PTIF", "BMP", "BMP2", "BMP3", "ICO", "ICON", "ICN", "CUR",
+            "HEIC", "HEIF", "AVIF", "PNM", "PBM", "PGM", "PPM", "PAM", "PFM", "PHM", "TGA", "ICB", "VDA", "VST",
         );
     }
 
@@ -315,6 +319,8 @@ string sub write_file(string op, string path) {
             addTestCase("lent objects, " + m, sub () { testLentObjects(m); });
             addTestCase("format prefix files, " + m, sub () { testFormatPrefixFiles(m); });
             addTestCase("montage directories, " + m, sub () { testMontageDirectories(m); });
+            addTestCase("all formats, " + m, sub () { testAllFormats(m); });
+            addTestCase("layers in TIFF data, " + m, sub () { testLayers(m); });
             addTestCase("lent drawings, " + m, sub () { testLentDrawings(m); });
             addTestCase("unrestricted, " + m, sub () { testUnrestricted(m); });
         }
@@ -353,6 +359,73 @@ string sub write_file(string op, string path) {
             # other formats are decoded
             assertEq("ok", p.callFunction("data_op", "ctor", png_data, "PNG"), sprintf("%s PNG %s", kind, mode));
             assertEq("ok", p.callFunction("data_op", "ctor", png_data, "png"), sprintf("%s png %s", kind, mode));
+        }
+    }
+
+    #! only the listed formats are decoded, whatever formats this ImageMagick has
+    private testAllFormats(string mode) {
+        foreach string kind in (RestrictedKinds) {
+            Program p = getProgram(kind, mode);
+            int allowed = 0;
+            foreach string format in (keys known_formats) {
+                string rv = p.callFunction("data_op", "ctor", binary("not an image"), format);
+                # ImageMagick lists formats that it cannot read, too
+                if (AllowedFormats{format}) {
+                    ++allowed;
+                    assertRegex("^(IMAGEMAGICK-ERROR|PERMISSION-DENIED: .* no decoder of its own)", rv,
+                        sprintf("%s %s %s", kind, format, mode));
+                } else {
+                    assertRegex("^PERMISSION-DENIED:", rv, sprintf("%s %s %s", kind, format, mode));
+                }
+            }
+            assertGt(20, allowed);
+            # images in the formats that every ImageMagick can write
+            foreach string format in ("PNG", "JPEG", "GIF", "TIFF", "BMP", "PNM", "PAM", "TGA", "WEBP", "AVIF",
+                "HEIC", "ICO") {
+                binary data;
+                try {
+                    data = (new MagickImage(16, 16, "red")).toData(format);
+                    new MagickImage(data, format);
+                } catch (hash<ExceptionInfo> ex) {
+                    # an optional library is missing
+                    assertTrue(inlist(format, ("WEBP", "AVIF", "HEIC")), format + ": " + ex.desc);
+                    continue;
+                }
+                assertEq("ok", p.callFunction("data_op", "ctor", data, format),
+                    sprintf("%s %s image %s", kind, format, mode));
+            }
+        }
+    }
+
+    #! the layers that Photoshop stores in a TIFF, which ImageMagick decodes as PSD data, are ignored
+    private testLayers(string mode) {
+        code n = binary sub (int i, int size) { return parse_hex_string(sprintf("%0" + (size * 2) + "x", i)); };
+        MagickImage img(8, 8, "white");
+        img.readData((new MagickImage(8, 8, "black")).toData("PNG"));
+        img.readData((new MagickImage(8, 8, "gray50")).toData("PNG"));
+        string path = dir + DirSep + "layers.psd";
+        img.writeFiles(path);
+        binary psd = ReadOnlyFile::readBinaryFile(path);
+        # the layers follow the header, the colors and the resources
+        int pos = 26;
+        for (int i = 0; i < 2; ++i) {
+            pos += 4 + hextoint(psd.substr(pos, 4).toHex());
+        }
+        binary size = psd.substr(pos + 4, 4);
+        binary layers = binary("Adobe Photoshop Document Data Block") + <00> + binary("8BIMLayr") + size
+            + psd.substr(pos + 8, hextoint(size.toHex())) + binary(strmul("\0", 16));
+        list<auto> entries = (
+            (256, 3, 1, 8), (257, 3, 1, 8), (258, 3, 1, 8), (259, 3, 1, 1), (262, 3, 1, 1), (273, 4, 1, 8),
+            (277, 3, 1, 1), (278, 3, 1, 8), (279, 4, 1, 64), (37724, 7, layers.size(), 8 + 64 + 2 + 120 + 4),
+        );
+        binary tiff = <4d4d002a00000048> + binary(strmul("x", 64)) + n(entries.size(), 2);
+        foreach list<auto> e in (entries) {
+            tiff += n(e[0], 2) + n(e[1], 2) + n(e[2], 4) + (e[1] == 3 ? n(e[3], 2) + <0000> : n(e[3], 4));
+        }
+        tiff += <00000000> + layers;
+        assertEq(3, (new MagickImage(tiff)).numberImages(), "unrestricted layers " + mode);
+        foreach string kind in (RestrictedKinds) {
+            assertEq(1, getProgram(kind, mode).callFunction("count_images", tiff), sprintf("%s layers %s", kind, mode));
         }
     }
 
@@ -569,8 +642,8 @@ string sub write_file(string op, string path) {
         assertRegex("Directory:", host.identify(), "host directory " + mode);
         foreach string kind in (RestrictedKinds) {
             Program p = getProgram(kind, mode);
-            # the directory of data that restricted code decodes is removed
-            assertEq("ok", p.callFunction("run_identify", miff_data), sprintf("%s identify MIFF %s", kind, mode));
+            assertRegex("^PERMISSION-DENIED:", p.callFunction("data_op", "ctor", miff_data),
+                sprintf("%s MIFF %s", kind, mode));
             # an image that has one is not described or written for restricted code
             assertRegex("^PERMISSION-DENIED:", p.callFunction("lent_call", host, "identify", ()),
                 sprintf("%s identify a host image %s", kind, mode));

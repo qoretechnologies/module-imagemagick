@@ -34,4 +34,13 @@
       or detected from the data or the file name, as are output formats written by external programs and fonts
       rendered with Ghostscript (see @ref imagemagickrestrictedformats,
       <a href="https://github.com/qoretechnologies/module-imagemagick/issues/13">issue 13</a>)
+    - restricted and sandboxed code and the restricted code that a host-created object was lent to can only read images
+      in the formats PNG, JPEG, GIF, WebP, TIFF, BMP, ICO, HEIC, AVIF, PNM and TGA
+      (see @ref imagemagickrestrictedformats)
+    - added limits for the memory, the files, the size, the number, the metadata and the processing time of images,
+      which are refused with \c IMAGEMAGICK-LIMIT-ERROR (see @ref imagemagicklimits,
+      @ref Qore::ImageMagick::MagickImage::getLimits() "MagickImage::getLimits()" and
+      @ref Qore::ImageMagick::MagickImage::setTimeLimit() "MagickImage::setTimeLimit()")
+    - an image that was read in an explicit format is written in the format that is set or given later; it was always
+      written in the format that it was read in
 */

@@ -62,28 +62,39 @@
     gives these classes for that code, also paths of its own (such as bundled images); module code that serves
     restricted code uses the methods that take and return data.
 
-    @subsection imagemagickrestrictedformats Formats Refused for Restricted Code
+    @subsection imagemagickrestrictedformats Formats for Restricted Code
 
-    ImageMagick decodes some formats with an external program (a delegate): PostScript and PDF (\c PS, \c EPS,
-    \c EPI, \c EPSF, \c EPSI, \c EPT, \c PDF, \c PDFA, \c AI), \c XPS and \c PCL with Ghostscript, which can
-    read other files, and others such as video formats with \c ffmpeg; and the data of formats such as \c MVG,
-    \c MSL, \c SVG and \c TEXT names other files or URLs that ImageMagick reads, or embeds data that ImageMagick
-    decodes in a format that it detects (such as \c WPG).  For code that a sandbox governs and for code restricted from
-    the \c FILESYSTEM, \c NETWORK, \c EXTERNAL_PROCESS or \c PROCESS_CONTROL functional domain (also the code that a
-    host-created object of a module class was lent to, as above), the methods that decode image data refuse such data
-    with \c PERMISSION-DENIED before it is decoded:
+    ImageMagick decodes some formats with an external program (a delegate), such as PostScript and PDF with
+    Ghostscript; the data of others names files or URLs that ImageMagick reads (such as \c MVG, \c MSL and \c SVG); and
+    some decoders need more memory, files or time than the @ref imagemagicklimits "limits" allow.  Code that a sandbox
+    governs and code restricted from the \c FILESYSTEM, \c NETWORK, \c EXTERNAL_PROCESS or \c PROCESS_CONTROL
+    functional domain (also the code that a host-created object of a module class was lent to, as above) can therefore
+    only read images in these formats:
+
+    |!Format|!Names in ImageMagick|!What is read
+    |PNG|\c PNG, \c PNG00, \c PNG8, \c PNG24, \c PNG32, \c PNG48, \c PNG64|one image; an animation's first one
+    |JPEG|\c JPEG, \c JPG, \c JPE, \c JPS, \c PJPEG|one image
+    |GIF|\c GIF, \c GIF87|all images
+    |WebP|\c WEBP|all images
+    |TIFF|\c TIFF, \c TIF, \c TIFF64, \c PTIF|all pages; the layers that Photoshop stores in a TIFF are ignored
+    |BMP|\c BMP, \c BMP2, \c BMP3|all images
+    |icons|\c ICO, \c ICON, \c ICN, \c CUR|all images
+    |HEIC and AVIF|\c HEIC, \c HEIF, \c AVIF|the primary image (see @ref imagemagicklimits)
+    |PNM|\c PNM, \c PBM, \c PGM, \c PPM, \c PAM, \c PFM, \c PHM|all images
+    |TGA|\c TGA, \c ICB, \c VDA, \c VST|one image
+
+    The methods that decode image data refuse all other formats with \c PERMISSION-DENIED before the data is decoded:
     - the format is decided first, on the bytes that are then decoded: data given to a method is detected as
       ImageMagick detects it, and a file is read into memory and detected from its data and its name's extension; the
       data is then decoded in the format that was decided, so ImageMagick does not detect it again; an explicit format
       is used as it is, and one that ImageMagick does not know is ignored, as ImageMagick ignores it
-    - a format is refused if ImageMagick has no decoder of its own for it (it would decode it with a delegate), if a
-      delegate is configured for its coder in ImageMagick's delegate configuration, if it or its coder is one of the
-      formats that are decoded by Ghostscript or another external program, or if its data names other files or embeds
-      data in a detected format; data whose format cannot be determined is refused with \c IMAGEMAGICK-ERROR
+    - a format in the table is refused, too, if ImageMagick has no decoder of its own for it (it would decode it with a
+      delegate) or if a delegate is configured for its coder in ImageMagick's delegate configuration; data whose format
+      cannot be determined is refused with \c IMAGEMAGICK-ERROR
     - the data is decoded with a file name that no file can have, so that ImageMagick takes the format prefix that it
-      adds as one also when a file named as the prefix (such as \c "PNG:") exists, and the montage directory of MIFF
-      data, which names images that ImageMagick reads when it identifies the image or writes it as JSON, is removed;
-      an image with such a directory (from unrestricted code) is not identified or written for such code
+      adds as one also when a file named as the prefix (such as \c "PNG:") exists
+    - an image with a montage directory (from MIFF data that unrestricted code read), which names images that
+      ImageMagick reads when it identifies the image or writes it as JSON, is not identified or written for such code
     - file names with ImageMagick syntax that selects a format or opens another file (a coder prefix such as
       \c "ps:" or \c "r:", a list file \c "@file", a \c "[...]" suffix or a \c "%" escape) are refused with
       \c FILESYSTEM-ACCESS-DENIED, and such code reads images only from regular files that the ImageMagick path
@@ -102,6 +113,70 @@
     @ref Qore::ImageMagick::MagickDrawing::setFont() "MagickDrawing::setFont()", and so to the actions of the
     @ref imagemagickdataproviderintro "ImageMagickDataProvider" module.  Unrestricted code decodes all formats as
     ImageMagick does, which the ImageMagick security policy (\c policy.xml) can restrict for all code.
+
+    @section imagemagicklimits Limits
+
+    The module sets limits when it is loaded.  They hold for the whole process and for all code in it:
+
+    |!Limit|!Value|!Description
+    |\c memory|1 GiB|memory for pixels, for all images of the process together
+    |\c map|2 GiB|memory-mapped files for pixels, used when the memory is taken
+    |\c area|256 million pixels|a larger image is kept in files, not in memory
+    |\c disk|8 GiB|temporary files for pixels, used when memory and memory-mapped files are taken
+    |\c width, \c height|32000 pixels|greatest size of an image
+    |\c images|10000|greatest number of images that are read from one file or value
+    |\c metadata|32 MiB|text, profiles and other data beside the pixels, unpacked from one value
+    |\c metadata_parts|2000|comments in PNM data, and comments and profile segments in JPEG data, in one value
+    |\c time|120 seconds|time for one call
+
+    @ref Qore::ImageMagick::MagickImage::getLimits() "MagickImage::getLimits()" returns the limits in force.  What
+    exceeds a limit is refused with \c IMAGEMAGICK-LIMIT-ERROR, which names the limit.
+
+    - The module never raises a limit: a lower one in ImageMagick's security policy (\c policy.xml) stays.
+    - To set another limit than the module's, set ImageMagick's environment variable before the process starts:
+      \c MAGICK_MEMORY_LIMIT, \c MAGICK_MAP_LIMIT, \c MAGICK_AREA_LIMIT, \c MAGICK_DISK_LIMIT, \c MAGICK_WIDTH_LIMIT,
+      \c MAGICK_HEIGHT_LIMIT or \c MAGICK_LIST_LENGTH_LIMIT (one image less than its value can be read); the security
+      policy still applies.  No %Qore code can raise these limits.
+    - The disk limit holds for all temporary files of the process together.  They are in the directory that
+      \c MAGICK_TEMPORARY_PATH or \c TMPDIR names, or else in the system's directory for temporary files.  Set
+      \c MAGICK_DISK_LIMIT to a lower value where less space is available.
+    - The memory is shared by all calls of the process: while a call uses it, another one can be refused.  An image with
+      8 bytes for each pixel (16 with an ImageMagick that calculates with floating point) needs 1.6 GiB for 200 million
+      pixels, and most operations need the image twice.
+    - The images of one object are all held at the same time.  With the limits above, about 90 pages in colour or 270 in
+      grey of A4 size with 300 dpi fit if ImageMagick calculates with floating point, and more if it doesn't.  Read a
+      larger document in parts (unrestricted code can add a range of pages to the path of a file, such as
+      \c "scan.tiff[0-49]"), or set a higher disk limit with \c MAGICK_DISK_LIMIT.
+    - The time counts for each call by itself, so images can be kept as long as needed, and no other call makes it
+      longer.  Unrestricted code can set another time for all calls of the process that start later with
+      @ref Qore::ImageMagick::MagickImage::setTimeLimit() "MagickImage::setTimeLimit()".  An image handles one call at a
+      time: another thread that uses the same image waits, and its time starts when its call does; cancelling the thread
+      doesn't end this wait.  A call is
+      stopped when ImageMagick next reports its progress: a decoder that reports none (such as that of JPEG 2000) is
+      stopped only after it has decoded an image.  The header and the data beside the pixels are read without such a
+      report, too.  Cancelling a thread works in the same way.
+    - A time limit of ImageMagick itself (\c time in \c policy.xml or \c MAGICK_TIME_LIMIT) counts from the creation of
+      an image.  Where one is set, images that are kept longer can no longer be used.
+    - The data beside the pixels is counted in PNG, MNG and JNG data, also where another format (such as BMP or an
+      icon) holds it, and in TIFF data, where the images can name the same data: there, what is named only once is not
+      counted, so a scan with a color profile on each page is read however many pages it has.  In JPEG and PNM data,
+      the comments and the profile segments are counted: ImageMagick goes over all that it has read of them for each one,
+      so their number is limited, too.  In JPEG data, a segment holds up to 64 KiB, so a large profile has several.
+    - From HEIC and AVIF data, only the primary image is read, as all images can name the same profile.  This also
+      holds for data that is decoded in one of these formats because the caller or the file's name says so.
+    - Unrestricted code can read more: all formats that ImageMagick has, whose limits are ImageMagick's own.  In formats
+      that are not in the table under @ref imagemagickrestrictedformats, the data beside the pixels is not counted, the
+      number of images can be checked only after decoding (such as in PSD data, with at most 65535 images), and data can
+      be unpacked to temporary files that no limit counts (\c ORA and \c MAT).  Files that it reads by their path are
+      read by ImageMagick itself: the data beside the pixels is not counted, all images of HEIC and AVIF files are read,
+      and the number of images in WebP files is checked after decoding.
+    - MNG data with loops (\c LOOP chunks) is refused, as nothing limits how often the data in them is read.
+      Unrestricted code can read it from a file by its path.
+    - For restricted code, the module reads a file into memory before it is decoded, so a file that is larger than the
+      memory limit is refused.
+    - A read that is refused or stopped adds no images.  After an operation that was stopped, the image can still be
+      used, but a part of its pixels can be changed already.  The temporary files are removed in each case, but a process that
+      is killed leaves them behind (their names start with \c magick-).
 
     @section imagemagickqlibmodules Qore User Modules
 
