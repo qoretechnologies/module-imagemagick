@@ -67,6 +67,7 @@ class ImageLimitsTest inherits QUnit::Test {
         addTestCase("all methods in a sandbox", \sandboxMethodsTest());
         addTestCase("the work of an operation in a sandbox", \sandboxWorkTest());
         addTestCase("palettes in a sandbox", \sandboxPaletteTest());
+        addTestCase("a file name with a memory limit", \imagePathTest());
         addTestCase("a pipe", \pipeTest());
         addTestCase("profiles, properties and many images in a sandbox", \sandboxExtraTest());
         addTestCase("reading in a sandbox", \sandboxReadTest());
@@ -1083,7 +1084,10 @@ class ImageLimitsTest inherits QUnit::Test {
 
     #! a result that is too large is refused before it is made, by the size that it has
     private assertRefused(int limit, float bytes, code c, string label) {
-        assertEq(Sandbox, limited(limit, c), label);
+        SandboxManager sm();
+        assertEq(Sandbox, limited(limit, c, sm), label);
+        # only the text of the error can be left
+        assertLt(1024, sm.getMemoryUsage(), label);
         *string needed = (error =~ x/pixels of the image need ([0-9]+) bytes/)[0];
         assertEq(True, exists needed, label + ": " + error);
         # the calculation can differ a little from what the library does
@@ -1356,6 +1360,18 @@ class ImageLimitsTest inherits QUnit::Test {
         assertGt(300 * 256 * 64, (error =~ x/pixels of the image need ([0-9]+) bytes/)[0].toInt(), error);
     }
 
+    #! with a memory limit, the size of a file is checked before it is decoded, and only plain file names can be used
+    imagePathTest() {
+        (new MagickImage(1000, 1000, "red")).writeFile(dir + "/large.png");
+        foreach hash<auto> i in ({dir + "/large.png": Sandbox, dir + "/large.png[0]": "FILESYSTEM-ACCESS-DENIED",
+            "png:" + dir + "/large.png": "FILESYSTEM-ACCESS-DENIED"}.pairIterator()) {
+            SandboxManager sm();
+            sm.setFilesystemDefaultPolicy(True);
+            assertEq(i.value, limited(1 * MiB, sub () { MagickImage image(i.key); }, sm), i.key + ": " + error);
+        }
+        assertEq(True, error =~ /cannot be used by code that a sandbox governs/, error);
+    }
+
     #! a pipe can only be read once; a sandbox refuses it without waiting for it
     pipeTest() {
         string path = dir + "/pipe";
@@ -1519,6 +1535,30 @@ class ImageLimitsTest inherits QUnit::Test {
             MagickImage img(600, 600, "red");
             img.liquidRescale(600, 600);
         }));
+        # resize() to the same size has work only with a filter
+        assertEq("ok", limited(600 * 600 * 3 * quantum + 200000, sub () {
+            MagickImage img(600, 600, "red");
+            img.resize(600, 600, "Undefined");
+        }));
+        assertRefused(600 * 600 * 3 * quantum + 200000, 600.0 * 600 * 3 * quantum, sub () {
+            MagickImage img(600, 600, "red");
+            img.resize(600, 600, "Lanczos");
+        }, "resize with a filter");
+        # a refused call leaves nothing behind
+        checkGrowth(8 * MiB, sub () {
+            int refused = 0;
+            limited(600 * 600 * 3 * quantum + 200000, sub () {
+                MagickImage img(600, 600, "red");
+                for (int i = 0; i < 400; ++i) {
+                    try {
+                        img.annotate("a", 10.0, 10.0, 0.0, NOTHING, 12.0, "blue");
+                    } catch (hash<ExceptionInfo> ex) {
+                        refused += (ex.err == Sandbox).toInt();
+                    }
+                }
+            });
+            assertEq(400, refused);
+        }, "annotate");
         # a size that is not a number
         assertEq(Sandbox, limited(4 * MiB, sub () {
             MagickImage img(10, 10, "red");

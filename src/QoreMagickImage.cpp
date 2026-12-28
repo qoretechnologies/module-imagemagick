@@ -134,10 +134,12 @@ static bool hasAlpha(const PixelWand* color) {
     return info.alpha_trait != UndefinedPixelTrait;
 }
 
-//! pings the images of a regular file; what is read from anything else, such as a pipe, cannot be read again
+//! pings the images of a file; what is read from a pipe or a device cannot be read again
+/** A path can also have what only ImageMagick understands, such as a format before it or a page after it
+*/
 static Image* pingPath(ImageInfo* info, const char* path, ExceptionInfo* ex) {
     struct stat sbuf;
-    if (stat(path, &sbuf) || !S_ISREG(sbuf.st_mode)) {
+    if (!stat(path, &sbuf) && !S_ISREG(sbuf.st_mode)) {
         return nullptr;
     }
     CopyMagickString(info->filename, path, MagickPathExtent);
@@ -1043,7 +1045,11 @@ void QoreMagickImage::resize(int64 width, int64 height, const char* filter, Exce
         return;
     }
     NewImages images(GetImageFromMagickWand(wand));
-    images.addResized(static_cast<double>(width), static_cast<double>(height));
+    // as in ResizeImage(): without a filter, there is no work for the same size
+    if (ft != UndefinedFilter || images.columns != static_cast<double>(width)
+        || images.rows != static_cast<double>(height)) {
+        images.addResized(static_cast<double>(width), static_cast<double>(height));
+    }
     if (images.check(xsink)) {
         return;
     }
@@ -1584,7 +1590,7 @@ void QoreMagickImage::annotate(const char* text, double x, double y, double angl
         return;
     }
     ImageCallLocker al(lock, monitor);
-    DrawingWand* dw = NewDrawingWand();
+    DrawingWandHelper dw;
     if (font && font[0]) {
         DrawSetFont(dw, font);
     }
@@ -1606,7 +1612,6 @@ void QoreMagickImage::annotate(const char* text, double x, double y, double angl
         return;
     }
     checkOpResult(MagickAnnotateImage(wand, dw, x, y, angle, text), "error annotating image", xsink);
-    DestroyDrawingWand(dw);
 }
 
 void QoreMagickImage::draw(DrawingWand* dw, ExceptionSink* xsink) {

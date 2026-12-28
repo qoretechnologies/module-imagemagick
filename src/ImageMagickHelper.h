@@ -133,6 +133,26 @@ private:
     PixelWand* pw;
 };
 
+//! RAII wrapper for temporary DrawingWand objects
+class DrawingWandHelper {
+public:
+    DLLLOCAL DrawingWandHelper() : dw(NewDrawingWand()) {}
+
+    DLLLOCAL ~DrawingWandHelper() {
+        if (dw) {
+            DestroyDrawingWand(dw);
+        }
+    }
+
+    DLLLOCAL operator DrawingWand*() const { return dw; }
+
+    DrawingWandHelper(const DrawingWandHelper&) = delete;
+    DrawingWandHelper& operator=(const DrawingWandHelper&) = delete;
+
+private:
+    DrawingWand* dw;
+};
+
 //! Returns the greatest number of images that are read from one file or value
 DLLLOCAL MagickSizeType getImageCountLimit();
 
