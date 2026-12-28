@@ -88,9 +88,23 @@ static int64 nowMs() {
         std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
+ImageMonitor::~ImageMonitor() {
+    refusal.clear();
+}
+
+void ImageMonitor::refuse(ExceptionSink& xsink) {
+    int none = None;
+    if (stopped.compare_exchange_strong(none, Refused, std::memory_order_acq_rel)) {
+        refusal.assimilate(xsink);
+    } else {
+        xsink.clear();
+    }
+}
+
 void ImageMonitor::start() {
     int64 ms = getTimeLimit();
     // a call that doesn't check whether it was stopped must not stop the next one
+    refusal.clear();
     stopped.store(None, std::memory_order_relaxed);
     limit.store(ms, std::memory_order_relaxed);
     deadline.store(nowMs() + ms, std::memory_order_relaxed);
@@ -144,7 +158,9 @@ bool ImageMonitor::check(ExceptionSink* xsink) {
     if (reason == None) {
         return false;
     }
-    if (reason == Cancelled) {
+    if (reason == Refused) {
+        xsink->assimilate(refusal);
+    } else if (reason == Cancelled) {
         xsink->raiseException("PROGRAM-INTERRUPTED", "ImageMagick operation interrupted");
     } else {
         xsink->raiseException("IMAGEMAGICK-LIMIT-ERROR", "the call was stopped as it reached the time limit "
@@ -1432,8 +1448,8 @@ int checkFontAccess(const char*& font, ExceptionSink* xsink) {
         return 0;
     }
     // a name without a path, from code that may not read a file with this name: it is only looked up among the
-    // registered fonts, and the result is the same whether or not there is such a file, so the code cannot find out
-    // which files there are; ImageMagick uses its default font for a name that is not registered
+    // registered fonts, whether or not there is such a file; ImageMagick uses its default font for a name that is not
+    // registered
     ExceptionInfoHolder ex;
     if (!ex.get()) {
         xsink->outOfMemory();
@@ -1444,7 +1460,8 @@ int checkFontAccess(const char*& font, ExceptionSink* xsink) {
     if (!ti) {
         font = "";
     } else if (!stat(font, &st)) {
-        // the registered font's own file, as ImageMagick would read the other one
+        // the registered font's own file, as ImageMagick would read the other one. A path cannot say which of several
+        // fonts in the file is meant, so this is the first one
         font = ti->glyphs ? ti->glyphs : "";
     }
     return 0;

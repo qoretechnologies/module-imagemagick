@@ -236,6 +236,8 @@ hashdecl Qore::ImageMagick::ImageInfo {
     string colorspace;
 
     //! Image type (e.g. "TrueColor", "Palette", "Grayscale")
+    /** For an image whose pixels were not read, this is the type that the header gives
+    */
     string image_type;
 
     //! Image resolution
@@ -247,10 +249,10 @@ hashdecl Qore::ImageMagick::ImageInfo {
     //! Number of images (for multi-image formats like GIF)
     int number_images;
 
-    //! Number of unique colors in the image
+    //! Number of unique colors in the image; 0 if its pixels were not read
     int colors;
 
-    //! Cryptographic signature of the image
+    //! Cryptographic signature of the image; empty if its pixels were not read
     string signature;
 }
 
@@ -311,6 +313,9 @@ hash<ImageInfo> info = img.getInfo();
 printf("Size: %dx%d, Format: %s\n", info.width, info.height, info.format);
 *string exif_date = img.getProperty("exif:DateTimeOriginal");
     @endcode
+
+    All methods that read, make or change an image can raise \c IMAGEMAGICK-LIMIT-ERROR (see @ref imagemagicklimits),
+    and \c SANDBOX-MEMORY-LIMIT in a sandbox with a memory limit (see @ref imagemagicksandboxmemory).
 
     @since %imagemagick 1.0
 */
@@ -445,7 +450,8 @@ nothing MagickImage::readData(binary data) [flags=NAMED_ARGS] {
 //! Gets image metadata from a file without reading pixel data
 /** @param path the path to the image file
 
-    @return an @ref Qore::ImageMagick::ImageInfo hash with image metadata
+    @return an @ref Qore::ImageMagick::ImageInfo hash with image metadata; as the pixels are not read, \c colors is 0,
+    \c signature is empty, and \c image_type is the type that the header gives
 
     @throw IMAGEMAGICK-ERROR error pinging the image file
     @throw IMAGEMAGICK-LIMIT-ERROR a limit is exceeded; see @ref imagemagicklimits
@@ -465,7 +471,8 @@ hash<ImageInfo> MagickImage::pingFile(string path) [dom=FILESYSTEM;flags=NAMED_A
 //! Gets image metadata from binary data without decoding pixel data
 /** @param data binary data containing an image
 
-    @return an @ref Qore::ImageMagick::ImageInfo hash with image metadata
+    @return an @ref Qore::ImageMagick::ImageInfo hash with image metadata; as the pixels are not read, \c colors is 0,
+    \c signature is empty, and \c image_type is the type that the header gives
 
     @throw IMAGEMAGICK-ERROR error pinging the image data
     @throw IMAGEMAGICK-LIMIT-ERROR a limit is exceeded; see @ref imagemagicklimits

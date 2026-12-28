@@ -28,6 +28,7 @@
 #include "QC_MagickImage.h"
 #include "QC_MagickDrawing.h"
 #include "ImageMagickHelper.h"
+#include "ImageMemory.h"
 
 static void imagemagick_module_init(QoreModuleInitContext& ctx, ExceptionSink& xsink);
 static void imagemagick_module_ns_init(QoreNamespace* rns, QoreNamespace* qns, ExceptionSink& xsink);
@@ -63,6 +64,7 @@ const TypedHashDecl* hashdeclImageLimits = nullptr;
 
 static void imagemagick_module_init(QoreModuleInitContext& ctx, ExceptionSink& xsink) {
     // Initialize MagickWand library
+    setMemoryMethods();
     MagickWandGenesis();
     setResourceLimits();
 
