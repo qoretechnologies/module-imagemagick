@@ -79,8 +79,7 @@ MagickDrawing::destructor() {
 //! Sets the font for text operations
 /** @param font the font name or path to a font file
 
-    @throw PERMISSION-DENIED the font names a file (it starts with \c "@" or \c "~", contains a path separator, or a
-    file with its name exists; ImageMagick reads such a file before it looks the name up among the registered fonts)
+    @throw PERMISSION-DENIED the font names a file (it starts with \c "@" or \c "~", or contains a path separator)
     and the calling code is restricted from the \c FILESYSTEM functional domain (also the code that a host-created
     object of a module class that gives the font was lent to; see @ref imagemagickcallerpaths)
     @throw IMAGEMAGICK-ERROR the font contains a quote, a backslash or a control character

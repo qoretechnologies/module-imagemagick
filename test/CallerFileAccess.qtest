@@ -176,6 +176,7 @@ MagickImage sub new_image() {
             addTestCase("requests without paths, " + m, sub () { testNoPaths(m); });
             addTestCase("network locations, " + m, sub () { testNetworkLocations(m); });
             addTestCase("helper methods, " + m, sub () { testHelpers(m); });
+            addTestCase("font names, " + m, sub () { testFontNames(m); });
             addTestCase("location options, " + m, sub () { testLocationOptions(m); });
             addTestCase("font injection, " + m, sub () { testFontInjection(m); });
             addTestCase("sandbox file names, " + m, sub () { testSandboxFileNames(m); });
@@ -359,14 +360,8 @@ MagickImage sub new_image() {
         # a failed case before this one can leave outputs
         reset();
         # a path that evaluates to False is a path too
-        # a font name that names a file in the current directory is a path too
-        File f();
-        f.open2("AvantGarde-Book", O_CREAT | O_WRONLY | O_TRUNC);
-        f.write(<00>);
-        f.close();
-        on_exit unlink("AvantGarde-Book");
         foreach list<string> h in (("output", out), ("output", "0"), ("load", image), ("annotate", font),
-                ("set-font", font), ("annotate", "AvantGarde-Book"), ("mvg", image)) {
+                ("set-font", font), ("mvg", image)) {
             string desc = sprintf("%s %s", h[0], mode);
             assertEq("PERMISSION-DENIED", getProgram("nofs", mode).callFunction("helper", h[0], h[1], image_data),
                 "nofs helper " + desc);
@@ -381,6 +376,82 @@ MagickImage sub new_image() {
                 "unrestricted helper " + desc);
             reset();
         }
+    }
+
+    #! a font without a path gives the same result with and without a file of its name for code that may not read files
+    private testFontNames(string mode) {
+        const string FontSource = "%modern
+%requires imagemagick
+%requires ImageMagickDataProvider
+
+list<string> sub fonts(string font, binary data) {
+    list<string> rv;
+    code run = sub (code c) {
+        try {
+            rv += c();
+        } catch (hash<ExceptionInfo> ex) {
+            rv += ex.err + ': ' + ex.desc;
+        }
+    };
+    run(string sub () {
+        MagickImage img(100, 30, 'white');
+        img.annotate('Ag', 5.0, 20.0, 0.0, font);
+        return img.signature();
+    });
+    run(string sub () {
+        MagickImage img(100, 30, 'white');
+        MagickDrawing d();
+        d.setFont(font);
+        d.annotation(5.0, 20.0, 'Ag');
+        img.draw(d);
+        return img.signature();
+    });
+    run(string sub () {
+        return ImageMagickImageActionBase::isFontFile(font).toString();
+    });
+    run(string sub () {
+        ImageMagickImageActionBase::checkRequestPaths({'font': font});
+        return 'checked';
+    });
+    run(string sub () {
+        binary b = new ImageMagickDataProvider().getChildProviderEx('image').getChildProviderEx('annotate')
+            .doRequest({'data': data, 'text': 'x', 'x': 1.0, 'y': 5.0, 'font': font, 'output_format': 'PNG'}).data;
+        return new MagickImage(b).signature();
+    });
+    return rv;
+}";
+        list<string> registered = MagickImage::queryFonts();
+        foreach string kind in ("nofs", "sandbox") {
+            Program p = getProgram(kind, mode, FontSource);
+            list<string> fonts = ("no-font-has-this-name",);
+            if (registered) {
+                fonts += registered[0];
+            }
+            foreach string name in (fonts) {
+                string label = sprintf("%s %s %s", kind, name, mode);
+                list<string> without = p.callFunction("fonts", name, image_data);
+                # the font is used, or the default font for a name that is not registered
+                assertRegex("^[0-9a-f]{64}$", without[0], label);
+                assertRegex("^[0-9a-f]{64}$", without[1], label);
+                {
+                    File f();
+                    f.open2(name, O_CREAT | O_WRONLY | O_TRUNC);
+                    f.write(<00>);
+                    f.close();
+                    on_exit unlink(name);
+                    assertEq(without, p.callFunction("fonts", name, image_data), label);
+                }
+            }
+        }
+        # unrestricted code uses the file, which is no font
+        File f();
+        f.open2("file-as-font", O_CREAT | O_WRONLY | O_TRUNC);
+        f.write(<00>);
+        f.close();
+        on_exit unlink("file-as-font");
+        list<string> l = getProgram("unrestricted", mode, FontSource).callFunction("fonts", "file-as-font", image_data);
+        assertRegex("^IMAGEMAGICK-ERROR", l[0], mode);
+        assertEq(("1", "checked"), l[2..3], mode);
     }
 
     #! the paths, fonts and data that a lent object gives the ImageMagick classes are decided with the restricted
@@ -624,7 +695,7 @@ MagickImage sub new_image() {
     }
 
     #! returns a Program of the given kind
-    private Program getProgram(string kind, string mode) {
+    private Program getProgram(string kind, string mode, string source = Source) {
         Program p;
         switch (kind) {
             case "nofs":
@@ -645,7 +716,7 @@ MagickImage sub new_image() {
                 break;
         }
         p.setExecMode(Modes{mode});
-        p.parse(Source, kind);
+        p.parse(source, kind);
         return p;
     }
 }

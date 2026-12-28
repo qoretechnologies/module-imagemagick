@@ -57,6 +57,11 @@
     calling code applies when a file is opened (\c FILESYSTEM-ACCESS-DENIED).  Images given as data in other formats,
     registered font names and the state of an existing object can be used by restricted code.
 
+    ImageMagick reads a font that is the name of an existing file as this file, before it looks for a registered font.
+    For code that may not read a file with this name, a font without a path is only looked up among the registered fonts
+    (@ref Qore::ImageMagick::MagickImage::queryFonts() "MagickImage::queryFonts()"): the result is the same whether or
+    not there is such a file, and the default font is used if the name is not registered.
+
     The code that decides is that of the caller of the module code that calls these classes, not the module's own
     %Program: a user module that restricted code calls (with or without a lent object) is refused the paths that it
     gives these classes for that code, also paths of its own (such as bundled images); module code that serves

@@ -9,7 +9,8 @@
     - a font that names a file is refused with \c PERMISSION-DENIED by
       @ref Qore::ImageMagick::MagickImage::annotate() "MagickImage::annotate()" and
       @ref Qore::ImageMagick::MagickDrawing::setFont() "MagickDrawing::setFont()" if the calling code is restricted
-      from the file system, and the file-system policy of a sandbox that governs the code applies to it
+      from the file system, and the file-system policy of a sandbox that governs the code applies to it; a font without
+      a path is only looked up among the registered fonts for code that may not read a file with this name
       (<a href="https://github.com/qoretechnologies/module-imagemagick/issues/8">issue 8</a>)
     - a font or font family with a quote, a backslash or a control character is refused, as it would add commands to
       the drawing script; for code that a sandbox governs, a file name with a coder prefix, a list file or a

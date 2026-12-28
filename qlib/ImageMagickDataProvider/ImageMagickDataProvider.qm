@@ -2179,8 +2179,9 @@ module ImageMagickDataProvider {
     fields are:
     - \c input_path, \c location, \c output_path and \c output_location of the actions that have them
     - \c image/composite: \c overlay_path and \c overlay_location
-    - \c font, if it names a file: a font that starts with \c "@" or \c "~", contains a path separator, or names an
-      existing file (ImageMagick reads such a file before it looks the name up among the registered fonts); the
+    - \c font, if it names a file: a font that starts with \c "@" or \c "~", or contains a path separator; any other
+      font is only looked up among the registered fonts for such code (see
+      @ref Qore::ImageMagick::MagickDrawing::setFont() "MagickDrawing::setFont()"); the
       \c annotate() method of @ref Qore::ImageMagick::MagickImage "MagickImage" and the \c setFont() method of
       @ref Qore::ImageMagick::MagickDrawing "MagickDrawing" refuse such a font for a restricted caller too, and a font
       or font family with a quote, a backslash or a control character for all callers

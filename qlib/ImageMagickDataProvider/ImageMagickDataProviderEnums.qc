@@ -192,7 +192,6 @@ public namespace ImageMagickDataProvider {
             "display_name": "PICT",
             "desc": "Apple Macintosh QuickDraw/PICT",
         },
-        # Raw camera formats
         # Scientific and specialized
         <AllowedValueInfo>{
             "value": "FITS",

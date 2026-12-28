@@ -404,13 +404,22 @@ int QoreMagickImage::checkOutputFormat(const char* path, bool all, FormatRule ru
     if (found) {
         return 0;
     }
-    // otherwise ImageMagick writes each image in its own format
+    // otherwise ImageMagick writes each image in its own format; if it does not know that, it takes the file name's
+    // extension as it is, which can name a format that SetImageInfo() does not take, such as "svgz" (WriteImage())
+    char extension[MagickPathExtent] = "";
+    if (path) {
+        GetPathComponent(path, ExtensionPath, extension);
+    }
     Image* image = GetImageFromMagickWand(wand);
     if (image && all) {
         image = GetFirstImageInList(image);
     }
     for (; image; image = all ? GetNextImageInList(image) : nullptr) {
-        if (checkEncodeFormat(image->magick, "the image", rule, xsink) < 0) {
+        int rc = checkEncodeFormat(image->magick, "the image", rule, xsink);
+        if (!rc) {
+            rc = checkEncodeFormat(extension, "the output file", rule, xsink);
+        }
+        if (rc < 0) {
             return -1;
         }
     }
@@ -433,7 +442,9 @@ int QoreMagickImage::checkNumberedFiles(const char* path, bool adjoin, Exception
     info->adjoin = adjoin ? MagickTrue : MagickFalse;
     CopyMagickString(info->filename, path, MagickPathExtent);
     SetImageInfo(info.get(), frames, ex.get());
-    if (info->adjoin != MagickFalse) {
+    // if the file name decides no format, the first image is written to a file with its number
+    bool one = info->adjoin != MagickFalse;
+    if (one && *info->magick) {
         return 0;
     }
     // the images are numbered from that of the first one if their own numbers do not go up
@@ -458,6 +469,9 @@ int QoreMagickImage::checkNumberedFiles(const char* path, bool adjoin, Exception
         }
         if (!smh->checkFilesystemAccess(name.c_str(), QSEC_WRITE | QSEC_CREATE, xsink)) {
             return -1;
+        }
+        if (one) {
+            break;
         }
     }
     return 0;

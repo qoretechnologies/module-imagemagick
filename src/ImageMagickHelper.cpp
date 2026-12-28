@@ -1397,7 +1397,7 @@ int checkFontRenderer(const char* font, bool text, bool untrusted, ExceptionSink
     return -1;
 }
 
-int checkFontAccess(const char* font, ExceptionSink* xsink) {
+int checkFontAccess(const char*& font, ExceptionSink* xsink) {
     if (!font || !font[0]) {
         return 0;
     }
@@ -1409,22 +1409,43 @@ int checkFontAccess(const char* font, ExceptionSink* xsink) {
     }
     // ImageMagick reads a font that names an existing file (before it looks the name up among the registered
     // fonts), and "@" introduces a file: such a font is the calling code's input
-    struct stat st;
-    bool path = font[0] == '@' || font[0] == '~' || strchr(font, '/') || strchr(font, '\\') || !stat(font, &st);
-    if (!path) {
-        return 0;
-    }
+    bool path = font[0] == '@' || font[0] == '~' || strchr(font, '/') || strchr(font, '\\');
     // the options of a module's own Program do not decide (module-imagemagick#8); the code that a host-created object
     // was lent to does (module-imagemagick#10)
-    if (callerRestricts(QDOM_FILESYSTEM, true)) {
+    bool restricted = callerRestricts(QDOM_FILESYSTEM, true);
+    if (path && restricted) {
         xsink->raiseException("PERMISSION-DENIED", "font '%s' names a file, which cannot be used: the calling code "
             "(also the code that a host-created object was lent to) is restricted from the FILESYSTEM functional "
             "domain", font);
         return -1;
     }
     QoreSandboxManagerHelper smh(QoreSandboxManagerHelper::Policy);
-    if (smh && !smh->checkFilesystemAccess(font[0] == '@' ? font + 1 : font, QSEC_READ, xsink)) {
+    if (path) {
+        return smh && !smh->checkFilesystemAccess(font[0] == '@' ? font + 1 : font, QSEC_READ, xsink) ? -1 : 0;
+    }
+    if (!restricted && smh) {
+        ExceptionSink denied;
+        restricted = !smh->checkFilesystemAccess(font, QSEC_READ, &denied);
+        denied.clear();
+    }
+    if (!restricted) {
+        return 0;
+    }
+    // a name without a path, from code that may not read a file with this name: it is only looked up among the
+    // registered fonts, and the result is the same whether or not there is such a file, so the code cannot find out
+    // which files there are; ImageMagick uses its default font for a name that is not registered
+    ExceptionInfoHolder ex;
+    if (!ex.get()) {
+        xsink->outOfMemory();
         return -1;
+    }
+    const TypeInfo* ti = GetTypeInfo(font, ex.get());
+    struct stat st;
+    if (!ti) {
+        font = "";
+    } else if (!stat(font, &st)) {
+        // the registered font's own file, as ImageMagick would read the other one
+        font = ti->glyphs ? ti->glyphs : "";
     }
     return 0;
 }
@@ -1614,6 +1635,8 @@ int checkDecodeFormat(const char* magick, FormatRule rule, ExceptionSink* xsink)
 
 // the formats that are written for restricted code and for images from untrusted sources; for each of them, the encoder
 // is known to write one file, to read none, and to run no program
+// NOTE: this holds with the options that the module's methods can set: a method for "partition" interlacing (one file
+// for each channel) or for an option that names a file must refuse it for such code and images
 static const char* const encode_formats[] = {
     "PNG", "PNG00", "PNG8", "PNG24", "PNG32", "PNG48", "PNG64",
     "JPEG", "JPG", "JPE", "JPS", "PJPEG",
@@ -1651,8 +1674,13 @@ int checkEncodeFormat(const char* magick, const char* what, FormatRule rule, Exc
             return 1;
         }
     } else if (!GetDelegateInfo(nullptr, magick, ex.get()) && !GetDelegateInfo("*", magick, ex.get())) {
-        // ImageMagick looks for another format then, or raises an error
-        return 0;
+        if (!mi) {
+            return 0;
+        }
+        // ImageMagick would look for another format: in the file name's extension, then in the image (WriteImage())
+        xsink->raiseException("IMAGEMAGICK-ERROR", "there is no encode delegate for format '%s', which is that of "
+            "%s: ImageMagick can only read this format", magick, what);
+        return -1;
     }
     if (rule == FR_IMAGE) {
         xsink->raiseException("IMAGEMAGICK-FORMAT-ERROR", "an image from an untrusted source is not written in format "

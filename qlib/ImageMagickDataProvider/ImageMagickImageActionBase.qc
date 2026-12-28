@@ -132,6 +132,9 @@ public class ImageMagickImageActionBase inherits AbstractDataProvider {
     /** ImageMagick reads a font that names an existing file as that file, before it looks the name up among the
         registered fonts, and \c "@" introduces a file: a font names a path if it starts with \c "@" or \c "~",
         contains a path separator, or a file with its name exists
+
+        @note no file is looked up if the calling code is restricted from the \c FILESYSTEM functional domain; a name
+        without a path is then only looked up among the registered fonts when the font is used
     */
     static bool isFontFile(auto font) {
         string f = font;
@@ -140,6 +143,9 @@ public class ImageMagickImageActionBase inherits AbstractDataProvider {
         }
         if (f =~ /[\/\\]/ || f =~ /^[@~]/) {
             return True;
+        }
+        if (SandboxManager::isLentToRestricted(DOM_FILESYSTEM)) {
+            return False;
         }
         try {
             return exists hstat(f);

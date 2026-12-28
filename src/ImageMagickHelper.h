@@ -253,14 +253,19 @@ enum FormatRule {
 
 //! Refuses a font that names a file if the calling code may not read the file
 /** ImageMagick reads a font that names an existing file as that file, before it looks the name up among the
-    registered fonts, and \c "@" introduces a file: a font that starts with \c "@" or \c "~", contains a path
-    separator or names an existing file is the calling code's input, so it is refused if that code is restricted from
-    the \c FILESYSTEM functional domain, and it is checked with the file-system policy of a sandbox that governs the
-    code; a font with a quote, a backslash or a control character is refused for all callers (checkFontName())
+    registered fonts, and \c "@" introduces a file.  A font that starts with \c "@" or \c "~" or contains a path
+    separator is the calling code's input: it is refused if that code is restricted from the \c FILESYSTEM functional
+    domain, and it is checked with the file-system policy of a sandbox that governs the code.  Any other name is only
+    looked up among the registered fonts if that code may not read a file with this name, and the result does not
+    depend on such a file.  A font with a quote, a backslash or a control character is refused for all callers
+    (checkFontName()).
+
+    @param font the font; changed to the font to use: a registered font's file, or an empty string for the default font
+    @param xsink exceptions are raised here
 
     @return 0 if the font can be used, -1 if an exception was raised
 */
-DLLLOCAL int checkFontAccess(const char* font, ExceptionSink* xsink);
+DLLLOCAL int checkFontAccess(const char*& font, ExceptionSink* xsink);
 
 //! Refuses, for restricted calling code, a file name whose ImageMagick syntax selects a format or opens another file
 /** Called for code that a sandbox governs or that is restricted from formats (callerRestrictsFormats()), and for an

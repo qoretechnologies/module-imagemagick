@@ -605,6 +605,31 @@ string sub write_file(string op, string path) {
         return sort(d.listFiles() + d.listDirs());
     }
 
+    #! returns a Program that can write files, but is restricted from starting programs, or governed by a sandbox
+    private Program getWriter(bool governed) {
+        Program p(governed ? PO_NEW_STYLE : (PO_NEW_STYLE | PO_NO_EXTERNAL_PROCESS));
+        if (governed) {
+            SandboxManager manager();
+            manager.addFilesystemAllowedPath(dir, QSEC_ALL);
+            p.setSandboxManager(manager);
+        }
+        p.parse("%modern
+%requires imagemagick
+string sub write(*binary data, *string format, string path) {
+    try {
+        MagickImage img = data ? new MagickImage(data) : new MagickImage(4, 4, 'red');
+        if (format) {
+            img.setFormat(format);
+        }
+        img.writeFile(path);
+        return 'ok';
+    } catch (hash<ExceptionInfo> ex) {
+        return ex.err + ': ' + ex.desc;
+    }
+}", "writer");
+        return p;
+    }
+
     #! for restricted code and images from untrusted sources, a format writes the given file, and no other one
     private testWrittenFormats() {
         string out = dir + "/written";
@@ -693,6 +718,72 @@ string sub write_file(string op, string path) {
         assertEq((), names(out));
         assertEq((), names(cwd));
 
+        # ImageMagick knows the format XPS, but it cannot write it: it would look for a format in the file name, also
+        # for one that it does not find there otherwise, such as "svgz", whose encoder can start another program
+        list<Program> writers = map getWriter($1), (True, False);
+        foreach hash<auto> i in ({
+            "o.svgz": "no encode delegate for format 'XPS', which is that of the image",
+            "o.xps": "no encode delegate for format 'XPS', which is that of the output file",
+            "o.data": "no encode delegate for format 'XPS', which is that of the image",
+            "o": "no encode delegate for format 'XPS', which is that of the image",
+        }.pairIterator()) {
+            img.setFormat("XPS");
+            try {
+                img.writeFile(out + "/" + i.key);
+                fail(i.key);
+            } catch (hash<ExceptionInfo> ex) {
+                assertRegex(i.value, ex.desc, i.key);
+            }
+            foreach Program p in (writers) {
+                assertRegex(i.value, p.callFunction("write", png_data, "XPS", out + "/" + i.key), i.key);
+            }
+            assertEq((), names(out), i.key);
+        }
+        # a format that is set is used
+        img.setFormat("PNG");
+        foreach string file in ("o.svgz", "o.data") {
+            foreach string method in ("writeFile", "writeFiles") {
+                call_object_method(img, method, out + "/" + file);
+                binary written_data = File::readBinaryFile(out + "/" + file);
+                # ImageMagick compresses files with some endings
+                if (written_data.substr(0, 2) == <1f8b>) {
+                    written_data = gunzip_to_binary(written_data);
+                }
+                assertEq("PNG", (new MagickImage(written_data)).format(), file);
+                assertEq((file,), names(out), file);
+                unlink(out + "/" + file);
+            }
+        }
+        # no format is set
+        foreach Program p in (writers) {
+            assertRegex("^PERMISSION-DENIED: .*'svgz'", p.callFunction("write", NOTHING, NOTHING, out + "/o.svgz"));
+        }
+        assertEq((), names(out));
+        assertEq((), names(cwd));
+
+        # the image's properties name no other file, and set no option of the encoder
+        img = MagickImage::loadUntrustedData(png_data);
+        foreach hash<auto> i in ({
+            "profile": out + "/profile",
+            "interlace": "partition",
+            "png:interlace": "partition",
+            "jpeg:q-table": out + "/table",
+            "delegate:bimodal": "true",
+            "temporary-path": out,
+            "filename": out + "/other",
+            "write-mask": out + "/mask",
+        }.pairIterator()) {
+            img.setProperty(i.key, i.value);
+        }
+        foreach string format in ("PNG", "JPEG", "RGB", "TIFF", "PS", "MIFF") {
+            string file = "o." + format.lwr();
+            img.setFormat(format);
+            img.writeFile(out + "/" + file);
+            assertEq((file,), names(out), format);
+            unlink(out + "/" + file);
+        }
+        assertEq((), names(cwd));
+
         # an ending that is no format: the image is written in its own format
         img.setFormat("GIF");
         foreach string file in ("o.data", "o") {
@@ -723,6 +814,7 @@ string sub write_file(string op, string path) {
         sm.addFilesystemDeniedPath(out + "/a-2.png");
         sm.addFilesystemDeniedPath(out + "/b-1");
         sm.addFilesystemDeniedPath(out + "/a-1.gif");
+        sm.addFilesystemDeniedPath(out + "/e-0.gif");
         Program p(PO_NEW_STYLE);
         p.setSandboxManager(sm);
         # writes three images, and returns the error, if there is one, and the files
@@ -752,6 +844,67 @@ string sub write_file(string op, string path) {
         # one file with all images
         assertEq(("ok", "a.gif"), write("a.gif", True));
         assertEq(("FILESYSTEM-ACCESS-DENIED",), write("a.gif", False));
+        # a numbered file that is not written is not checked
+        assertEq(("ok", "e.gif"), write("e.gif", True));
+        assertEq(("FILESYSTEM-ACCESS-DENIED",), write("e.gif", False));
+
+        # each file that is written is checked: with this file denied, there is none
+        mkdir(out + "/d.x");
+        code<list<string>()> all = list<string> sub () {
+            return sort(select names(out), $1 != "d.x") + map "d.x/" + $1, names(out + "/d.x");
+        };
+        int checked = 0;
+        int single = 0;
+        foreach string format in ("PNG", "GIF", "PDF") {
+            foreach string name in ("a.png", "a", "a.png.gz", ".png", "a.", "a-5.png", "d.x/a", "d.x/a.png", "a.svgz",
+                "a.gif", "a.xyz", "A.PNG", "a b.png") {
+                foreach bool adjoin in (True, False) {
+                    code<string(*string)> run = string sub (*string denied) {
+                        SandboxManager manager();
+                        manager.setFilesystemDefaultPolicy(False);
+                        manager.addFilesystemAllowedPath(out, QSEC_ALL);
+                        if (denied) {
+                            manager.addFilesystemDeniedPath(out + "/" + denied);
+                        }
+                        Program governed(PO_NEW_STYLE);
+                        governed.setSandboxManager(manager);
+                        string err = "ok";
+                        SandboxManager::callGoverned(auto sub () {
+                            MagickImage several(png_data);
+                            several.readData(png_data);
+                            several.readData(png_data);
+                            several.setFormat(format);
+                            try {
+                                several.writeFiles(out + "/" + name, adjoin);
+                            } catch (hash<ExceptionInfo> ex) {
+                                err = ex.err;
+                            }
+                        }, governed);
+                        return err;
+                    };
+                    string label = sprintf("%s %y %y", format, name, adjoin);
+                    string result = run();
+                    list<string> files = all();
+                    map unlink(out + "/" + $1), files;
+                    assertEq(("ok", False), (result, !files), label);
+                    if (files == ("a-0",)) {
+                        # the name decides no format: only the first image is written, so the others are not checked
+                        assertEq("ok", run("a-1"), label);
+                        assertEq(files, all(), label);
+                        unlink(out + "/a-0");
+                        ++single;
+                    }
+                    foreach string file in (files) {
+                        assertEq("FILESYSTEM-ACCESS-DENIED", run(file), label + " " + file);
+                        assertEq((), all(), label + " " + file);
+                        ++checked;
+                    }
+                }
+            }
+        }
+        assertGt(100, checked);
+        assertGt(0, single);
+        rmdir(out + "/d.x");
 
         # images that the host has selected from a file keep their numbers
         MagickImage three(png_data);
