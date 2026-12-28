@@ -38,10 +38,10 @@ locales are checked against the built provider with qore-misc-tools.
 Source preparation and qualification
 ------------------------------------
 
-Use a fresh version for each changed upload. This snapshot precedes 1.0.0.
-From a clean committed checkout:
+Use a fresh version for each changed upload. The version is
+the one of the newest entry in debian/changelog. From a clean committed checkout:
 
-    version=1.0.0~git20260928.1
+    version=$(dpkg-parsechangelog -S Version | sed 's/-[^-]*$//')
     mkdir -p ../imagemagick-package-work
     git archive --format=tar --prefix="qore-imagemagick-module-$version/" \
         HEAD -- . ':!debian' | xz > \
