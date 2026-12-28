@@ -37,6 +37,16 @@
     - restricted and sandboxed code and the restricted code that a host-created object was lent to can only read images
       in the formats PNG, JPEG, GIF, WebP, TIFF, BMP, ICO, HEIC, AVIF, PNM and TGA
       (see @ref imagemagickrestrictedformats)
+    - added @ref Qore::ImageMagick::MagickImage::loadUntrustedData() "MagickImage::loadUntrustedData()" and
+      @ref Qore::ImageMagick::MagickImage::loadUntrustedFile() "MagickImage::loadUntrustedFile()", which use the same
+      formats for all code; the actions of the @ref imagemagickdataproviderintro "ImageMagickDataProvider" module read
+      all images with them (see @ref imagemagickuntrusted)
+    - for restricted code and for images from untrusted sources, only formats are written that ImageMagick writes
+      itself and to one file; HTML, MPC, SVG, video formats and others are refused (see
+      @ref imagemagickrestrictedformats), and the file-system policy is asked for each file that
+      @ref Qore::ImageMagick::MagickImage::writeFiles() "MagickImage::writeFiles()" makes
+    - the file names \c "-" and those that start with \c "|" are refused for restricted code, as other names with a meaning
+      for ImageMagick are; use \c "./-" for a file with such a name
     - added limits for the memory, the files, the size, the number, the metadata and the processing time of images,
       which are refused with \c IMAGEMAGICK-LIMIT-ERROR (see @ref imagemagicklimits,
       @ref Qore::ImageMagick::MagickImage::getLimits() "MagickImage::getLimits()" and

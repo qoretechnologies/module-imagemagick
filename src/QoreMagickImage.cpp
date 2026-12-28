@@ -133,13 +133,14 @@ static MagickSizeType countWebPImages(const void* data, size_t len) {
     (module-imagemagick#13)
 
     @param src the data or the file
-    @param restricted true if the calling code is restricted from formats; a file must be read into memory then
+    @param rule if it is not FR_NONE, only some formats are decoded; a file must be read into memory then
     @param ping true to ping the images instead of decoding them
     @param monitor stops the call; it must live as long as the wand
     @param context the description of the call for errors
 */
-static MagickWand* readImages(const ImageSource& src, bool restricted, bool ping, ImageMonitor& monitor,
+static MagickWand* readImages(const ImageSource& src, FormatRule rule, bool ping, ImageMonitor& monitor,
         const char* context, ExceptionSink* xsink) {
+    bool restricted = rule != FR_NONE;
     ImageInfoHolder info;
     ExceptionInfoHolder ex;
     if (!info.get() || !ex.get()) {
@@ -154,7 +155,7 @@ static MagickWand* readImages(const ImageSource& src, bool restricted, bool ping
             return nullptr;
         }
         magick = getDecodeFormat(src.data, src.len, src.format, src.path);
-        if (checkDecodeFormat(magick.c_str(), xsink)) {
+        if (checkDecodeFormat(magick.c_str(), rule, xsink)) {
             return nullptr;
         }
         // BlobToImage() and PingBlob() read the data with the format as a prefix ("PNG:<name>"), which ImageMagick
@@ -239,18 +240,18 @@ static MagickWand* readImages(const ImageSource& src, bool restricted, bool ping
     return pw.release();
 }
 
-//! reads a file; for restricted calling code, its data is read into memory first, so its format is decided on the
+//! reads a file; if only some formats are used, its data is read into memory first, so its format is decided on the
 //! bytes that are decoded
-static MagickWand* readImageFile(const char* path, bool restricted, bool ping, ImageMonitor& monitor,
+static MagickWand* readImageFile(const char* path, FormatRule rule, bool ping, ImageMonitor& monitor,
         const char* context, ExceptionSink* xsink) {
-    if (!restricted) {
-        return readImages({nullptr, 0, nullptr, path}, false, ping, monitor, context, xsink);
+    if (rule == FR_NONE) {
+        return readImages({nullptr, 0, nullptr, path}, rule, ping, monitor, context, xsink);
     }
     std::vector<unsigned char> buf;
     if (readRegularFile(path, buf, xsink)) {
         return nullptr;
     }
-    return readImages({buf.data(), buf.size(), nullptr, path}, true, ping, monitor, context, xsink);
+    return readImages({buf.data(), buf.size(), nullptr, path}, rule, ping, monitor, context, xsink);
 }
 
 //! returns the information of the image in the given wand
@@ -289,19 +290,26 @@ static QoreHashNode* pingInfo(MagickWand* pw, ImageMonitor& monitor, ExceptionSi
     return monitor.check(xsink) || *xsink ? nullptr : h.release();
 }
 
+//! returns the rule for the formats of a call; the restriction of the calling code comes first
+static FormatRule getRule(bool sandboxed, bool untrusted) {
+    return callerRestrictsFormats(sandboxed) ? FR_CALLER : (untrusted ? FR_IMAGE : FR_NONE);
+}
+
 //! checks a path that a method reads or writes; returns 0 if it can be used, -1 if an exception was raised
-/** @param restricted set to true if the calling code is restricted from formats (callerRestrictsFormats())
+/** @param untrusted true if the image comes from an untrusted source
+    @param rule set to the rule for the formats of the call
 */
-static int checkPath(const char* path, int access, bool& restricted, ExceptionSink* xsink) {
+static int checkPath(const char* path, int access, bool untrusted, FormatRule& rule, ExceptionSink* xsink) {
     // a path of the calling code (also of the code that a host-created object was lent to; module-imagemagick#10)
     if (checkCallerPath(path, xsink)) {
         return -1;
     }
     // the policy of the sandbox that governs the code that calls the method (module-imagemagick#11)
     QoreSandboxManagerHelper smh(QoreSandboxManagerHelper::Policy);
-    restricted = callerRestrictsFormats(static_cast<bool>(smh));
-    // ImageMagick file name syntax selects a format or opens another file (module-imagemagick#13)
-    if (restricted && checkMagickFileName(path, xsink)) {
+    rule = getRule(static_cast<bool>(smh), untrusted);
+    // ImageMagick file name syntax selects a format or opens another file (module-imagemagick#13); the name of a file
+    // that is read for an image from an untrusted source is not given to ImageMagick, so it can have any characters
+    if ((rule == FR_CALLER || (rule == FR_IMAGE && (access & QSEC_WRITE))) && checkMagickFileName(path, rule, xsink)) {
         return -1;
     }
     if (smh && !smh->checkFilesystemAccess(path, access, xsink)) {
@@ -310,10 +318,9 @@ static int checkPath(const char* path, int access, bool& restricted, ExceptionSi
     return 0;
 }
 
-//! returns true if the calling code is restricted from formats (callerRestrictsFormats())
-static bool restrictedCaller() {
+FormatRule QoreMagickImage::getFormatRule() const {
     QoreSandboxManagerHelper smh(QoreSandboxManagerHelper::Policy);
-    return callerRestrictsFormats(static_cast<bool>(smh));
+    return getRule(static_cast<bool>(smh), untrusted);
 }
 
 int QoreMagickImage::addImages(MagickWand* pw, ExceptionSink* xsink) {
@@ -345,12 +352,17 @@ static std::string getOutputFormat(const char* magick, const char* path, size_t 
     return info->magick;
 }
 
-int QoreMagickImage::checkNoDirectory(ExceptionSink* xsink) {
+int QoreMagickImage::checkNoDirectory(FormatRule rule, ExceptionSink* xsink) {
     // a montage directory (read from MIFF data) names images that ImageMagick reads with full file name syntax when
     // the image is identified verbosely or written as JSON, YAML or INFO
     Image* image = GetImageFromMagickWand(wand);
     for (image = image ? GetFirstImageInList(image) : nullptr; image; image = GetNextImageInList(image)) {
         if (image->directory) {
+            if (rule == FR_IMAGE) {
+                xsink->raiseException("IMAGEMAGICK-FORMAT-ERROR", "the image has a montage directory, which names "
+                    "other images that ImageMagick reads when it describes the image");
+                return -1;
+            }
             xsink->raiseException("PERMISSION-DENIED", "the image has a montage directory, which names other images "
                 "that ImageMagick reads when it describes the image, and the calling code (also the code that a "
                 "host-created object was lent to) is restricted from the FILESYSTEM, NETWORK, EXTERNAL_PROCESS or "
@@ -361,47 +373,104 @@ int QoreMagickImage::checkNoDirectory(ExceptionSink* xsink) {
     return 0;
 }
 
-int QoreMagickImage::checkOutputFormat(const char* path, bool all, ExceptionSink* xsink) {
-    if (checkNoDirectory(xsink)) {
+int QoreMagickImage::checkOutputFormat(const char* path, bool all, FormatRule rule, ExceptionSink* xsink) {
+    if (checkNoDirectory(rule, xsink)) {
         return -1;
     }
     size_t frames = all ? MagickGetNumberImages(wand) : 1;
     // the format that ImageMagick writes in: the wand's format (set by an explicit read format; WriteImages() does
     // not use it), else the file name's; the file name's extension, which WriteImage() falls back to when the format
     // has no encoder (WriteImage(), WriteImages(), ImageToBlob())
+    bool found = false;
     if (!all) {
         char* wf = MagickGetFormat(wand);
         std::string magick = getOutputFormat(wf, path, frames);
         if (wf) {
             MagickRelinquishMemory(wf);
         }
-        if (checkEncodeFormat(magick.c_str(), xsink)) {
+        int rc = checkEncodeFormat(magick.c_str(), path ? "the output file or the image" : "the image", rule, xsink);
+        if (rc < 0) {
             return -1;
         }
+        found = rc > 0;
     }
-    if (path && checkEncodeFormat(getOutputFormat(nullptr, path, frames).c_str(), xsink)) {
-        return -1;
+    if (path) {
+        int rc = checkEncodeFormat(getOutputFormat(nullptr, path, frames).c_str(), "the output file", rule, xsink);
+        if (rc < 0) {
+            return -1;
+        }
+        found = found || rc > 0;
     }
-    // ImageMagick falls back to the format of an image whose output format has no encoder, and writes each image in
-    // its own format if the file name and the wand give none
+    if (found) {
+        return 0;
+    }
+    // otherwise ImageMagick writes each image in its own format
     Image* image = GetImageFromMagickWand(wand);
     if (image && all) {
         image = GetFirstImageInList(image);
     }
     for (; image; image = all ? GetNextImageInList(image) : nullptr) {
-        if (checkEncodeFormat(image->magick, xsink)) {
+        if (checkEncodeFormat(image->magick, "the image", rule, xsink) < 0) {
             return -1;
         }
     }
     return 0;
 }
 
-QoreMagickImage::QoreMagickImage(const char* path, ExceptionSink* xsink) : wand(NewMagickWand()) {
+int QoreMagickImage::checkNumberedFiles(const char* path, bool adjoin, ExceptionSink* xsink) {
+    QoreSandboxManagerHelper smh(QoreSandboxManagerHelper::Policy);
+    size_t frames = MagickGetNumberImages(wand);
+    if (!smh || frames < 2) {
+        return 0;
+    }
+    ImageInfoHolder info;
+    ExceptionInfoHolder ex;
+    if (!info.get() || !ex.get()) {
+        xsink->outOfMemory();
+        return -1;
+    }
+    // as in WriteImages(): one file if the format can have several images
+    info->adjoin = adjoin ? MagickTrue : MagickFalse;
+    CopyMagickString(info->filename, path, MagickPathExtent);
+    SetImageInfo(info.get(), frames, ex.get());
+    if (info->adjoin != MagickFalse) {
+        return 0;
+    }
+    // the images are numbered from that of the first one if their own numbers do not go up
+    const Image* first = GetFirstImageInList(GetImageFromMagickWand(wand));
+    bool renumber = false;
+    for (const Image* p = first; GetNextImageInList(p); p = GetNextImageInList(p)) {
+        if (p->scene >= GetNextImageInList(p)->scene) {
+            renumber = true;
+            break;
+        }
+    }
+    // the names as in OpenBlob()
+    char root[MagickPathExtent];
+    char extension[MagickPathExtent];
+    GetPathComponent(path, RootPath, root);
+    GetPathComponent(path, ExtensionPath, extension);
+    size_t scene = first->scene;
+    for (const Image* p = first; p; p = GetNextImageInList(p), ++scene) {
+        std::string name = std::string(root) + "-" + std::to_string(renumber ? scene : p->scene);
+        if (*extension) {
+            name += std::string(".") + extension;
+        }
+        if (!smh->checkFilesystemAccess(name.c_str(), QSEC_WRITE | QSEC_CREATE, xsink)) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+QoreMagickImage::QoreMagickImage(const char* path, ExceptionSink* xsink, bool untrusted) : wand(NewMagickWand()),
+        untrusted(untrusted) {
     setupProgressMonitor();
     readFile(path, xsink);
 }
 
-QoreMagickImage::QoreMagickImage(const BinaryNode* data, ExceptionSink* xsink) : wand(NewMagickWand()) {
+QoreMagickImage::QoreMagickImage(const BinaryNode* data, ExceptionSink* xsink, bool untrusted)
+        : wand(NewMagickWand()), untrusted(untrusted) {
     setupProgressMonitor();
     readData(data, xsink);
 }
@@ -420,7 +489,7 @@ QoreMagickImage::QoreMagickImage(size_t width, size_t height, const char* backgr
 }
 
 QoreMagickImage::QoreMagickImage(const QoreMagickImage& old,
-                                 ExceptionSink* xsink) : wand(old.cloneWand()) {
+                                 ExceptionSink* xsink) : wand(old.cloneWand()), untrusted(old.untrusted) {
     if (!wand) {
         xsink->raiseException("IMAGEMAGICK-ERROR", "failed to clone MagickWand");
     } else {
@@ -452,8 +521,8 @@ QoreMagickImage::~QoreMagickImage() {
 // --- I/O ---
 
 void QoreMagickImage::readFile(const char* path, ExceptionSink* xsink) {
-    bool restricted;
-    if (checkPath(path, QSEC_READ, restricted, xsink)) {
+    FormatRule rule;
+    if (checkPath(path, QSEC_READ, untrusted, rule, xsink)) {
         return;
     }
     // Check for I/O interrupt before file operation
@@ -461,7 +530,7 @@ void QoreMagickImage::readFile(const char* path, ExceptionSink* xsink) {
         return;
     }
     ImageMonitor read_monitor;
-    MagickWandHolder pw(readImageFile(path, restricted, false, read_monitor, "error reading image file", xsink),
+    MagickWandHolder pw(readImageFile(path, rule, false, read_monitor, "error reading image file", xsink),
         DestroyMagickWand);
     if (pw) {
         addImages(pw.get(), xsink);
@@ -482,7 +551,7 @@ void QoreMagickImage::readDataWithFormat(const BinaryNode* data, const char* for
     // is refused (module-imagemagick#8, #13)
     ImageMonitor read_monitor;
     MagickWandHolder pw(readImages({data->getPtr() ? data->getPtr() : "", data->size(), format, nullptr},
-        restrictedCaller(), false, read_monitor, format ? "error reading image from binary data with format"
+        getFormatRule(), false, read_monitor, format ? "error reading image from binary data with format"
         : "error reading image from binary data", xsink), DestroyMagickWand);
     if (pw) {
         addImages(pw.get(), xsink);
@@ -490,8 +559,8 @@ void QoreMagickImage::readDataWithFormat(const BinaryNode* data, const char* for
 }
 
 QoreHashNode* QoreMagickImage::pingFile(const char* path, ExceptionSink* xsink) {
-    bool restricted;
-    if (checkPath(path, QSEC_READ, restricted, xsink)) {
+    FormatRule rule;
+    if (checkPath(path, QSEC_READ, untrusted, rule, xsink)) {
         return nullptr;
     }
     // Check for I/O interrupt before file operation
@@ -499,7 +568,7 @@ QoreHashNode* QoreMagickImage::pingFile(const char* path, ExceptionSink* xsink) 
         return nullptr;
     }
     ImageMonitor ping_monitor;
-    MagickWandHolder pw(readImageFile(path, restricted, true, ping_monitor, "error pinging image file", xsink),
+    MagickWandHolder pw(readImageFile(path, rule, true, ping_monitor, "error pinging image file", xsink),
         DestroyMagickWand);
     return pw ? pingInfo(pw.get(), ping_monitor, xsink) : nullptr;
 }
@@ -510,13 +579,13 @@ QoreHashNode* QoreMagickImage::pingData(const BinaryNode* data, ExceptionSink* x
     }
     ImageMonitor ping_monitor;
     MagickWandHolder pw(readImages({data->getPtr() ? data->getPtr() : "", data->size(), nullptr, nullptr},
-        restrictedCaller(), true, ping_monitor, "error pinging image data", xsink), DestroyMagickWand);
+        getFormatRule(), true, ping_monitor, "error pinging image data", xsink), DestroyMagickWand);
     return pw ? pingInfo(pw.get(), ping_monitor, xsink) : nullptr;
 }
 
 void QoreMagickImage::writeFile(const char* path, ExceptionSink* xsink) {
-    bool restricted;
-    if (checkPath(path, QSEC_WRITE | QSEC_CREATE, restricted, xsink)) {
+    FormatRule rule;
+    if (checkPath(path, QSEC_WRITE | QSEC_CREATE, untrusted, rule, xsink)) {
         return;
     }
     // Check for I/O interrupt before file operation
@@ -524,16 +593,16 @@ void QoreMagickImage::writeFile(const char* path, ExceptionSink* xsink) {
         return;
     }
     ImageCallLocker al(lock, monitor);
-    // an output format that ImageMagick writes with an external program (module-imagemagick#13)
-    if (restricted && checkOutputFormat(path, false, xsink)) {
+    // only formats that ImageMagick writes itself and to one file (module-imagemagick#13)
+    if (rule != FR_NONE && checkOutputFormat(path, false, rule, xsink)) {
         return;
     }
     checkOpResult(MagickWriteImage(wand, path), "error writing image file", xsink);
 }
 
 void QoreMagickImage::writeFiles(const char* path, bool adjoin, ExceptionSink* xsink) {
-    bool restricted;
-    if (checkPath(path, QSEC_WRITE | QSEC_CREATE, restricted, xsink)) {
+    FormatRule rule;
+    if (checkPath(path, QSEC_WRITE | QSEC_CREATE, untrusted, rule, xsink)) {
         return;
     }
     // Check for I/O interrupt before file operation
@@ -541,8 +610,8 @@ void QoreMagickImage::writeFiles(const char* path, bool adjoin, ExceptionSink* x
         return;
     }
     ImageCallLocker al(lock, monitor);
-    // an output format that ImageMagick writes with an external program (module-imagemagick#13)
-    if (restricted && checkOutputFormat(path, true, xsink)) {
+    // only formats that ImageMagick writes itself and to one file (module-imagemagick#13)
+    if (rule != FR_NONE && (checkOutputFormat(path, true, rule, xsink) || checkNumberedFiles(path, adjoin, xsink))) {
         return;
     }
     checkOpResult(MagickWriteImages(wand, path, adjoin ? MagickTrue : MagickFalse), "error writing image files", xsink);
@@ -550,8 +619,9 @@ void QoreMagickImage::writeFiles(const char* path, bool adjoin, ExceptionSink* x
 
 BinaryNode* QoreMagickImage::toData(ExceptionSink* xsink) {
     ImageCallLocker al(lock, monitor);
-    // an output format that ImageMagick writes with an external program (module-imagemagick#13)
-    if (restrictedCaller() && checkOutputFormat(nullptr, false, xsink)) {
+    // only formats that ImageMagick writes itself and to one file (module-imagemagick#13)
+    FormatRule rule = getFormatRule();
+    if (rule != FR_NONE && checkOutputFormat(nullptr, false, rule, xsink)) {
         return nullptr;
     }
     size_t length;
@@ -578,8 +648,9 @@ BinaryNode* QoreMagickImage::toDataWithFormat(const char* format, ExceptionSink*
     char* old_format = MagickGetImageFormat(wand);
     MagickSetImageFormat(wand, format);
     size_t length;
-    // an output format that ImageMagick writes with an external program (module-imagemagick#13)
-    unsigned char* data = restrictedCaller() && checkOutputFormat(nullptr, false, xsink)
+    // only formats that ImageMagick writes itself and to one file (module-imagemagick#13)
+    FormatRule rule = getFormatRule();
+    unsigned char* data = rule != FR_NONE && checkOutputFormat(nullptr, false, rule, xsink)
         ? nullptr
         : MagickGetImageBlob(wand, &length);
     // Restore format
@@ -698,7 +769,8 @@ QoreStringNode* QoreMagickImage::getSignature(ExceptionSink* xsink) {
 QoreStringNode* QoreMagickImage::identify(ExceptionSink* xsink) {
     ImageCallLocker al(lock, monitor);
     // the verbose identification reads the images of a montage directory (module-imagemagick#13)
-    if (restrictedCaller() && checkNoDirectory(xsink)) {
+    FormatRule rule = getFormatRule();
+    if (rule != FR_NONE && checkNoDirectory(rule, xsink)) {
         return nullptr;
     }
     char* id = MagickIdentifyImage(wand);
@@ -1257,7 +1329,7 @@ void QoreMagickImage::annotate(const char* text, double x, double y, double angl
                                const char* stroke_color, ExceptionSink* xsink) {
     // a font file is the calling code's input: checked before anything is drawn; a font or text that ImageMagick
     // renders with Ghostscript or an X server is refused for restricted code (module-imagemagick#13)
-    if (checkFontRenderer(font, true, xsink) || checkFontAccess(font, xsink)) {
+    if (checkFontRenderer(font, true, untrusted, xsink) || checkFontAccess(font, xsink)) {
         return;
     }
     ImageCallLocker al(lock, monitor);
@@ -1294,7 +1366,7 @@ void QoreMagickImage::draw(DrawingWand* dw, ExceptionSink* xsink) {
                 MagickRelinquishMemory(mvg);
             }
         }
-        int rc = checkFontRenderer(font, text, xsink);
+        int rc = checkFontRenderer(font, text, untrusted, xsink);
         if (font) {
             MagickRelinquishMemory(font);
         }

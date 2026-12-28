@@ -117,17 +117,7 @@ public namespace ImageMagickDataProvider {
             "display_name": "JPEG XL",
             "desc": "JPEG XL (next-gen, lossless and lossy, excellent compression)",
         },
-        <AllowedValueInfo>{
-            "value": "APNG",
-            "display_name": "APNG",
-            "desc": "Animated Portable Network Graphics",
-        },
         # Vector and document formats
-        <AllowedValueInfo>{
-            "value": "SVG",
-            "display_name": "SVG",
-            "desc": "Scalable Vector Graphics (vector format)",
-        },
         <AllowedValueInfo>{
             "value": "PDF",
             "display_name": "PDF",
@@ -148,11 +138,6 @@ public namespace ImageMagickDataProvider {
             "value": "PSD",
             "display_name": "PSD",
             "desc": "Adobe Photoshop Document",
-        },
-        <AllowedValueInfo>{
-            "value": "XCF",
-            "display_name": "XCF",
-            "desc": "GIMP native format",
         },
         <AllowedValueInfo>{
             "value": "EXR",
@@ -208,46 +193,6 @@ public namespace ImageMagickDataProvider {
             "desc": "Apple Macintosh QuickDraw/PICT",
         },
         # Raw camera formats
-        <AllowedValueInfo>{
-            "value": "DNG",
-            "display_name": "DNG",
-            "desc": "Adobe Digital Negative (universal raw)",
-        },
-        <AllowedValueInfo>{
-            "value": "CR2",
-            "display_name": "CR2",
-            "desc": "Canon Raw 2",
-        },
-        <AllowedValueInfo>{
-            "value": "NEF",
-            "display_name": "NEF",
-            "desc": "Nikon Electronic Format (raw)",
-        },
-        <AllowedValueInfo>{
-            "value": "ARW",
-            "display_name": "ARW",
-            "desc": "Sony Alpha Raw",
-        },
-        <AllowedValueInfo>{
-            "value": "ORF",
-            "display_name": "ORF",
-            "desc": "Olympus Raw Format",
-        },
-        <AllowedValueInfo>{
-            "value": "RW2",
-            "display_name": "RW2",
-            "desc": "Panasonic Raw",
-        },
-        <AllowedValueInfo>{
-            "value": "RAF",
-            "display_name": "RAF",
-            "desc": "Fujifilm Raw",
-        },
-        <AllowedValueInfo>{
-            "value": "PEF",
-            "display_name": "PEF",
-            "desc": "Pentax Electronic Format (raw)",
-        },
         # Scientific and specialized
         <AllowedValueInfo>{
             "value": "FITS",
@@ -326,11 +271,6 @@ public namespace ImageMagickDataProvider {
             "value": "MNG",
             "display_name": "MNG",
             "desc": "Multiple-image Network Graphics (animated)",
-        },
-        <AllowedValueInfo>{
-            "value": "DJVU",
-            "display_name": "DjVu",
-            "desc": "DjVu (scanned documents, high compression)",
         },
         <AllowedValueInfo>{
             "value": "SGI",

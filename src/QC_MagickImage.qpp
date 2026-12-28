@@ -487,7 +487,7 @@ hash<ImageInfo> MagickImage::pingData(binary data) [flags=NAMED_ARGS] {
     @throw PERMISSION-DENIED the path is given by a method of an object of a module class that the host created and
     gave to code restricted from the \c FILESYSTEM functional domain (see @ref imagemagickcallerpaths)
     @throw PERMISSION-DENIED the calling code is restricted from formats (see @ref imagemagickrestrictedformats) and
-    ImageMagick would write the image in a format that it writes with an external program or shows on a display, or
+    ImageMagick would write the image in a format that is not in the list of those that are written, or
     an image has a montage directory
 */
 nothing MagickImage::writeFile(string path) [dom=FILESYSTEM;flags=NAMED_ARGS] {
@@ -506,7 +506,7 @@ nothing MagickImage::writeFile(string path) [dom=FILESYSTEM;flags=NAMED_ARGS] {
     @throw PERMISSION-DENIED the path is given by a method of an object of a module class that the host created and
     gave to code restricted from the \c FILESYSTEM functional domain (see @ref imagemagickcallerpaths)
     @throw PERMISSION-DENIED the calling code is restricted from formats (see @ref imagemagickrestrictedformats) and
-    ImageMagick would write the image in a format that it writes with an external program or shows on a display, or
+    ImageMagick would write the image in a format that is not in the list of those that are written, or
     an image has a montage directory
 */
 nothing MagickImage::writeFiles(string path, bool adjoin = True) [dom=FILESYSTEM;flags=NAMED_ARGS] {
@@ -518,7 +518,7 @@ nothing MagickImage::writeFiles(string path, bool adjoin = True) [dom=FILESYSTEM
 
     @throw IMAGEMAGICK-ERROR error getting the image data
     @throw PERMISSION-DENIED the calling code is restricted from formats (see @ref imagemagickrestrictedformats) and
-    ImageMagick would write the image in a format that it writes with an external program or shows on a display, or
+    ImageMagick would write the image in a format that is not in the list of those that are written, or
     an image has a montage directory
 */
 binary MagickImage::toData() {
@@ -532,7 +532,7 @@ binary MagickImage::toData() {
 
     @throw IMAGEMAGICK-ERROR error getting the image data
     @throw PERMISSION-DENIED the calling code is restricted from formats (see @ref imagemagickrestrictedformats) and
-    ImageMagick would write the image in a format that it writes with an external program or shows on a display, or
+    ImageMagick would write the image in a format that is not in the list of those that are written, or
     an image has a montage directory
 */
 binary MagickImage::toData(string format) [flags=NAMED_ARGS] {
@@ -1557,6 +1557,55 @@ string MagickImage::getPixelColor(int x, int y) [flags=NAMED_ARGS] {
 */
 nothing MagickImage::setPixelColor(int x, int y, string color) [flags=NAMED_ARGS] {
     img->setPixelColor(x, y, color->c_str(), xsink);
+}
+
+// --- Images from untrusted sources ---
+
+//! Reads an image from binary data that comes from an untrusted source
+/** Whatever the calling code may use, only the formats that are decoded for restricted code are decoded (see
+    @ref imagemagickrestrictedformats): their data names no other files, and no other program is started.  The object
+    keeps this rule for everything that it reads and writes later, and a copy of it has it, too (see
+    @ref imagemagickuntrusted).
+
+    @par Example:
+    @code{.py}
+MagickImage img = MagickImage::loadUntrustedData(upload);
+img.thumbnail(200, 200);
+binary png = img.toData("PNG");
+    @endcode
+
+    @param data binary data containing an image
+
+    @return the image
+
+    @throw IMAGEMAGICK-FORMAT-ERROR ImageMagick would decode the data in another format
+    @throw IMAGEMAGICK-ERROR error reading the image data
+    @throw IMAGEMAGICK-LIMIT-ERROR a limit is exceeded; see @ref imagemagicklimits
+    @throw PERMISSION-DENIED the calling code is restricted from formats (see @ref imagemagickrestrictedformats) and
+    ImageMagick would decode the data in a format that is not decoded for such code
+*/
+static MagickImage MagickImage::loadUntrustedData(binary data) [flags=NAMED_ARGS] {
+    ReferenceHolder<QoreMagickImage> holder(new QoreMagickImage(data, xsink, true), xsink);
+    return *xsink ? QoreValue() : new QoreObject(QC_MAGICKIMAGE, getProgram(), holder.release());
+}
+
+//! Reads an image from a file that comes from an untrusted source
+/** As @ref MagickImage::loadUntrustedData() "loadUntrustedData()" for a file, which must be a regular one; its name is
+    not given to ImageMagick, so it has no ImageMagick syntax
+
+    @param path the path to the image file
+
+    @return the image
+
+    @throw IMAGEMAGICK-FORMAT-ERROR ImageMagick would decode the file in another format
+    @throw IMAGEMAGICK-ERROR error reading the image file
+    @throw IMAGEMAGICK-LIMIT-ERROR a limit is exceeded; see @ref imagemagicklimits
+    @throw FILESYSTEM-ACCESS-DENIED as @ref MagickImage::constructor(string) "constructor()"
+    @throw PERMISSION-DENIED as @ref MagickImage::constructor(string) "constructor()"
+*/
+static MagickImage MagickImage::loadUntrustedFile(string path) [dom=FILESYSTEM;flags=NAMED_ARGS] {
+    ReferenceHolder<QoreMagickImage> holder(new QoreMagickImage(path->c_str(), xsink, true), xsink);
+    return *xsink ? QoreValue() : new QoreObject(QC_MAGICKIMAGE, getProgram(), holder.release());
 }
 
 // --- Static query methods ---

@@ -37,8 +37,10 @@ public class ImageMagickImageActionBase inherits AbstractDataProvider {
 
     #! Loads an image from a request hash (input_path, data, or location)
     /** The paths and locations of the request are checked first (checkRequestPaths()), so an action that calls this
-        method first refuses a restricted caller before anything is read or written
+        method first refuses a restricted caller before anything is read or written.  An image of a request is an
+        untrusted one, whoever calls the action: see @ref imagemagickdataprovider_formats
 
+        @throw IMAGEMAGICK-FORMAT-ERROR the image has a format that is not used for untrusted images
         @throw PERMISSION-DENIED the calling code (also the code that a host-created provider was lent to) is restricted
         from the \c FILESYSTEM functional domain, or from a functional domain of the handler of a location; see
         checkRequestPaths()
@@ -46,15 +48,15 @@ public class ImageMagickImageActionBase inherits AbstractDataProvider {
     static MagickImage loadImage(hash<auto> req) {
         ImageMagickImageActionBase::checkRequestPaths(req);
         if (req.input_path) {
-            return new MagickImage(req.input_path);
+            return MagickImage::loadUntrustedFile(req.input_path);
         }
         if (req.location) {
-            return new MagickImage(FileLocationHandler::getBinaryFileFromLocation(req.location));
+            return MagickImage::loadUntrustedData(FileLocationHandler::getBinaryFileFromLocation(req.location));
         }
         if (!req.data) {
             throw "IMAGEMAGICK-ERROR", "one of 'input_path', 'data', or 'location' must be provided";
         }
-        return new MagickImage(req.data);
+        return MagickImage::loadUntrustedData(req.data);
     }
 
     #! Returns the image as a response hash with optional output writing

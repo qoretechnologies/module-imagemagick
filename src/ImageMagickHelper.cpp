@@ -1359,7 +1359,7 @@ bool haveFreetype() {
     return false;
 }
 
-int checkFontRenderer(const char* font, bool text, ExceptionSink* xsink) {
+int checkFontRenderer(const char* font, bool text, bool untrusted, ExceptionSink* xsink) {
     // ImageMagick renders a font that starts with "^" with Ghostscript (a PostScript program that it decodes), one
     // that starts with "-" with an X server, and all text with Ghostscript if it was built without FreeType
     // (module-imagemagick#13)
@@ -1369,7 +1369,18 @@ int checkFontRenderer(const char* font, bool text, ExceptionSink* xsink) {
     }
     QoreSandboxManagerHelper smh(QoreSandboxManagerHelper::Policy);
     if (!callerRestrictsFormats(static_cast<bool>(smh))) {
-        return 0;
+        if (!untrusted) {
+            return 0;
+        }
+        if (delegate_font) {
+            xsink->raiseException("IMAGEMAGICK-FORMAT-ERROR", "font '%s' cannot be used on an image from an untrusted "
+                "source: it would be rendered by another program; use the name of a registered font (see "
+                "MagickImage::queryFonts()) or a font file", font);
+        } else {
+            xsink->raiseException("IMAGEMAGICK-FORMAT-ERROR", "text cannot be drawn on an image from an untrusted "
+                "source: ImageMagick was built without FreeType, so another program would render it");
+        }
+        return -1;
     }
     if (delegate_font) {
         xsink->raiseException("PERMISSION-DENIED", "font '%s' cannot be used: ImageMagick renders a font whose "
@@ -1393,7 +1404,7 @@ int checkFontAccess(const char* font, ExceptionSink* xsink) {
     if (checkFontName(font, "font", xsink)) {
         return -1;
     }
-    if (checkFontRenderer(font, false, xsink)) {
+    if (checkFontRenderer(font, false, false, xsink)) {
         return -1;
     }
     // ImageMagick reads a font that names an existing file (before it looks the name up among the registered
@@ -1418,7 +1429,7 @@ int checkFontAccess(const char* font, ExceptionSink* xsink) {
     return 0;
 }
 
-int checkMagickFileName(const char* path, ExceptionSink* xsink) {
+int checkMagickFileName(const char* path, FormatRule rule, ExceptionSink* xsink) {
     // a coder prefix ("png:file"), a list file ("@file") and a scene or size suffix ("file[0]") make ImageMagick
     // open another file than the one that the policy checks; "%" in a name that is written is replaced with image
     // properties and the scene number (InterpretImageFilename()); one-letter coders exist (such as "r:"), so a
@@ -1433,10 +1444,18 @@ int checkMagickFileName(const char* path, ExceptionSink* xsink) {
     bool prefix = *p == ':' && p != path;
 #endif
     size_t len = strlen(path);
-    if (prefix || path[0] == '@' || (len && path[len - 1] == ']') || strchr(path, '%')) {
+    // "-" is standard input or output, and a name that starts with "|" is a command if ImageMagick was built with pipes
+    if (prefix || path[0] == '@' || path[0] == '|' || !strcmp(path, "-") || (len && path[len - 1] == ']')
+        || strchr(path, '%')) {
+        if (rule == FR_IMAGE) {
+            xsink->raiseException("IMAGEMAGICK-FORMAT-ERROR", "file name '%s' cannot be used for an image from an "
+                "untrusted source: ImageMagick would interpret its coder prefix, list file, command, suffix or '%%' "
+                "escape; use a name without them and set the format of the image", path);
+            return -1;
+        }
         xsink->raiseException("FILESYSTEM-ACCESS-DENIED", "file name '%s' cannot be used by code that a sandbox "
             "governs or that is restricted from the FILESYSTEM, NETWORK, EXTERNAL_PROCESS or PROCESS_CONTROL "
-            "functional domain: ImageMagick would interpret its coder prefix, list file, suffix or '%%' escape",
+            "functional domain: ImageMagick would interpret its coder prefix, list file, command, suffix or '%%' escape",
             path);
         return -1;
     }
@@ -1554,7 +1573,7 @@ static bool hasDecodeDelegate(const char* name, ExceptionInfo* ex) {
     return false;
 }
 
-int checkDecodeFormat(const char* magick, ExceptionSink* xsink) {
+int checkDecodeFormat(const char* magick, FormatRule rule, ExceptionSink* xsink) {
     if (!magick || !*magick) {
         xsink->raiseException("IMAGEMAGICK-ERROR", "the format of the image data cannot be determined");
         return -1;
@@ -1579,6 +1598,13 @@ int checkDecodeFormat(const char* magick, ExceptionSink* xsink) {
     if (!why) {
         return 0;
     }
+    if (rule == FR_IMAGE) {
+        xsink->raiseException("IMAGEMAGICK-FORMAT-ERROR", "image data in format '%s' is not decoded from an untrusted "
+            "source: only the formats PNG, JPEG, GIF, WEBP, TIFF, BMP, ICO, HEIC, AVIF, PNM and TGA are, if "
+            "ImageMagick decodes them itself; convert the image to one of them, for example PNG, before it is used "
+            "here", magick);
+        return -1;
+    }
     xsink->raiseException("PERMISSION-DENIED", "image data in format '%s' cannot be decoded for the calling code: "
         "%s, and the calling code (also the code that a host-created object was lent to) is restricted from the "
         "FILESYSTEM, NETWORK, EXTERNAL_PROCESS or PROCESS_CONTROL functional domain, or a sandbox governs it",
@@ -1586,14 +1612,31 @@ int checkDecodeFormat(const char* magick, ExceptionSink* xsink) {
     return -1;
 }
 
-// output formats that ImageMagick encodes with an external program or shows on a display, as format or coder
-// (module) names
-static const char* const encode_delegate_formats[] = {
-    "VIDEO", "X", "SHOW", "WIN", "PRINT", "BROWSE", "EDIT", "LAUNCH", "OPEN", "CLIPBOARD", "SCAN", "TRACE", "BPG",
-    "JXR", "WDP", "LEP", "ILBM",
+// the formats that are written for restricted code and for images from untrusted sources; for each of them, the encoder
+// is known to write one file, to read none, and to run no program
+static const char* const encode_formats[] = {
+    "PNG", "PNG00", "PNG8", "PNG24", "PNG32", "PNG48", "PNG64",
+    "JPEG", "JPG", "JPE", "JPS", "PJPEG",
+    "GIF", "GIF87",
+    "WEBP",
+    "TIFF", "TIF", "TIFF64", "PTIF",
+    "BMP", "BMP2", "BMP3",
+    "ICO", "ICON", "ICN", "CUR",
+    "HEIC", "HEIF", "AVIF",
+    "JXL",
+    "JP2", "J2K", "J2C", "JPC", "JPM",
+    "PNM", "PBM", "PGM", "PPM", "PAM", "PFM", "PHM",
+    "TGA", "ICB", "VDA", "VST",
+    "PDF", "PS", "PS2", "PS3", "EPS", "EPS2", "EPS3",
+    "PSD", "PSB",
+    "EXR", "DPX", "CIN", "HDR", "FITS", "FTS", "DDS",
+    "PCX", "DCX", "SGI", "SUN", "RAS", "WBMP", "PICT", "PCT", "XBM", "XPM", "QOI", "FARBFELD", "FF",
+    "RGB", "RGBA", "BGR", "BGRA", "CMYK", "CMYKA", "GRAY", "GRAYA", "YUV",
+    "JBIG", "JBG", "BIE", "JNG", "MNG",
+    "MIFF",
 };
 
-int checkEncodeFormat(const char* magick, ExceptionSink* xsink) {
+int checkEncodeFormat(const char* magick, const char* what, FormatRule rule, ExceptionSink* xsink) {
     if (!magick || !*magick) {
         return 0;
     }
@@ -1603,26 +1646,25 @@ int checkEncodeFormat(const char* magick, ExceptionSink* xsink) {
         return -1;
     }
     const MagickInfo* mi = isFormatName(magick) ? GetMagickInfo(magick, ex.get()) : nullptr;
-    const char* module = mi ? GetMagickModuleName(mi) : nullptr;
-    bool refused;
-    if (!mi || !GetImageEncoder(mi)) {
-        // ImageMagick writes a format with no encoder of its own with a delegate if one is configured (WriteImage())
-        refused = GetDelegateInfo(nullptr, magick, ex.get()) || GetDelegateInfo("*", magick, ex.get())
-            || inList(magick, encode_delegate_formats,
-                sizeof(encode_delegate_formats) / sizeof(encode_delegate_formats[0]));
-    } else {
-        refused = inList(magick, encode_delegate_formats,
-                sizeof(encode_delegate_formats) / sizeof(encode_delegate_formats[0]))
-            || inList(module, encode_delegate_formats,
-                sizeof(encode_delegate_formats) / sizeof(encode_delegate_formats[0]));
-    }
-    if (!refused) {
+    if (mi && GetImageEncoder(mi)) {
+        if (inList(magick, encode_formats, sizeof(encode_formats) / sizeof(encode_formats[0]))) {
+            return 1;
+        }
+    } else if (!GetDelegateInfo(nullptr, magick, ex.get()) && !GetDelegateInfo("*", magick, ex.get())) {
+        // ImageMagick looks for another format then, or raises an error
         return 0;
     }
-    xsink->raiseException("PERMISSION-DENIED", "images cannot be written in format '%s' for the calling code: "
-        "ImageMagick writes this format with an external program (a delegate) or shows it on a display, and the "
-        "calling code (also the code that a host-created object was lent to) is restricted from the FILESYSTEM, "
-        "NETWORK, EXTERNAL_PROCESS or PROCESS_CONTROL functional domain, or a sandbox governs it", magick);
+    if (rule == FR_IMAGE) {
+        xsink->raiseException("IMAGEMAGICK-FORMAT-ERROR", "an image from an untrusted source is not written in format "
+            "'%s', which is that of %s: only the formats are used that ImageMagick writes itself and to one file, for "
+            "example PNG, JPEG or WEBP", magick, what);
+        return -1;
+    }
+    xsink->raiseException("PERMISSION-DENIED", "images are not written in format '%s', which is that of %s, for the "
+        "calling code: only the formats are used that ImageMagick writes itself and to one file, for example PNG, JPEG "
+        "or WEBP, as the calling code (also the code that a host-created object was lent to) is restricted from the "
+        "FILESYSTEM, NETWORK, EXTERNAL_PROCESS or PROCESS_CONTROL functional domain, or a sandbox governs it", magick,
+        what);
     return -1;
 }
 
@@ -1657,8 +1699,8 @@ int readRegularFile(const char* path, std::vector<unsigned char>& buf, Exception
         return -1;
     }
     if (!S_ISREG(st.st_mode)) {
-        xsink->raiseException("IMAGEMAGICK-ERROR", "error reading image file '%s': for restricted calling code, "
-            "images are read only from regular files", path);
+        xsink->raiseException("IMAGEMAGICK-ERROR", "error reading image file '%s': it is not a regular file; "
+            "restricted code, and images from untrusted sources, use only regular files", path);
         return -1;
     }
     if (checkFileSize(path, static_cast<uint64_t>(st.st_size), xsink)) {

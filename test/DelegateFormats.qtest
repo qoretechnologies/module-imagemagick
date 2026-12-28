@@ -134,6 +134,11 @@ string sub to_data(string format) {
     return run(sub () { new MagickImage(4, 4, \"red\").toData(format); });
 }
 
+# decodes the data as data from an untrusted source
+string sub untrusted(binary data) {
+    return run(sub () { MagickImage img = MagickImage::loadUntrustedData(data); });
+}
+
 # returns the number of images in the given data
 int sub count_images(binary data) {
     return new MagickImage(data).numberImages();
@@ -189,6 +194,17 @@ string sub write_file(string op, string path) {
         const EpsData = "%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 8 8\nnewpath 0 0 moveto 8 0 lineto 8 8 lineto "
             "0 8 lineto closepath fill\n";
 
+        #! the formats that are written for restricted code and for images from untrusted sources
+        const WrittenFormats = (
+            "PNG", "PNG00", "PNG8", "PNG24", "PNG32", "PNG48", "PNG64", "JPEG", "JPG", "JPE", "JPS", "PJPEG", "GIF",
+            "GIF87", "WEBP", "TIFF", "TIF", "TIFF64", "PTIF", "BMP", "BMP2", "BMP3", "ICO", "ICON", "ICN", "CUR",
+            "HEIC", "HEIF", "AVIF", "JXL", "JP2", "J2K", "J2C", "JPC", "JPM", "PNM", "PBM", "PGM", "PPM", "PAM",
+            "PFM", "PHM", "TGA", "ICB", "VDA", "VST", "PDF", "PS", "PS2", "PS3", "EPS", "EPS2", "EPS3", "PSD",
+            "PSB", "EXR", "DPX", "CIN", "HDR", "FITS", "FTS", "DDS", "PCX", "DCX", "SGI", "SUN", "RAS", "WBMP",
+            "PICT", "PCT", "XBM", "XPM", "QOI", "FARBFELD", "FF", "RGB", "RGBA", "BGR", "BGRA", "CMYK", "CMYKA",
+            "GRAY", "GRAYA", "YUV", "JBIG", "JBG", "BIE", "JNG", "MNG", "MIFF",
+        );
+
         #! the restricted kinds of callers
         const RestrictedKinds = ("nofs", "noext", "noproc", "sandbox");
 
@@ -239,11 +255,14 @@ string sub write_file(string op, string path) {
         binary miff_data;
         #! output formats that the ImageMagick configuration writes with a delegate
         hash<string, bool> encode_delegates;
+        #! the directory of the data provider's source files
+        string qlib_dir;
         #! the formats that ImageMagick provides
         hash<string, bool> known_formats;
     }
 
     constructor() : QUnit::Test("DelegateFormats", "1.0", \ARGV) {
+        qlib_dir = realpath(get_script_dir()) + "/../qlib/ImageMagickDataProvider";
         dir = make_tmp_dir("imagemagick-delegate-formats-");
         MagickImage img(8, 8, "red");
         png_data = img.toData("PNG");
@@ -283,7 +302,7 @@ string sub write_file(string op, string path) {
                 "/usr/local/etc/ImageMagick-7/delegates.xml") {
             if (is_file(cfg)) {
                 string xml = ReadOnlyFile::readTextFile(cfg);
-                foreach string name in ("print", "bpg", "launch") {
+                foreach string name in ("print", "bpg", "launch", "trace") {
                     if (xml.find("encode=\"" + name + "\"") >= 0) {
                         encode_delegates{name} = True;
                     }
@@ -307,6 +326,12 @@ string sub write_file(string op, string path) {
             }
         }
 
+        addTestCase("untrusted images", \testUntrusted());
+        addTestCase("images of requests", \testRequestImages());
+        addTestCase("formats of requests", \testRequestFormats());
+        addTestCase("formats that are written", \testWrittenFormats());
+        addTestCase("numbered files", \testNumberedFiles());
+        addTestCase("files of requests in a sandbox", \testRequestFiles());
         foreach string mode in (keys Modes) {
             string m = mode;
             addTestCase("explicit formats, " + m, sub () { testExplicitFormats(m); });
@@ -330,6 +355,422 @@ string sub write_file(string op, string path) {
     destructor() {
         if (dir) {
             remove_tree(dir);
+        }
+    }
+
+    #! asserts that the call is refused as the image comes from an untrusted source
+    private assertUntrusted(string text, code c, string label) {
+        try {
+            c();
+            fail(label + ": not refused");
+        } catch (hash<ExceptionInfo> ex) {
+            assertEq("IMAGEMAGICK-FORMAT-ERROR", ex.err, label + ": " + ex.desc);
+            assertRegex(text, ex.desc, label);
+        }
+    }
+
+    #! an object for an image from an untrusted source uses the same formats for every caller
+    private testUntrusted() {
+        assertEq("PNG", MagickImage::loadUntrustedData(png_data).format());
+        assertEq("PNG", MagickImage::loadUntrustedFile(png_file).format());
+        foreach string format in ("JPEG", "GIF", "WEBP", "TIFF", "BMP", "ICO", "PNM", "TGA") {
+            if (!known_formats{format}) {
+                continue;
+            }
+            MagickImage img(8, 8, "red");
+            string file = dir + "/untrusted." + format.lwr();
+            img.setFormat(format);
+            img.writeFile(file);
+            assertEq(8, MagickImage::loadUntrustedFile(file).width(), format);
+            if (format != "TGA" && format != "ICO") {
+                assertEq(8, MagickImage::loadUntrustedData(File::readBinaryFile(file)).width(), format);
+            }
+        }
+
+        MagickImage img = MagickImage::loadUntrustedData(png_data);
+        # a copy has the same rule
+        foreach MagickImage i in ((img, img.copy())) {
+            foreach hash<auto> h in (refused_data.pairIterator()) {
+                assertUntrusted("is not decoded from an untrusted source.*PNG", sub () {
+                    MagickImage::loadUntrustedData(h.value);
+                }, h.key);
+                assertUntrusted("is not decoded", sub () { i.readData(h.value); }, h.key);
+                assertUntrusted("is not decoded", sub () { i.pingData(h.value); }, h.key);
+            }
+            foreach hash<auto> h in (refused_files.pairIterator()) {
+                assertUntrusted("is not decoded from an untrusted source.*PNG", sub () {
+                    MagickImage::loadUntrustedFile(h.value);
+                }, h.key);
+                assertUntrusted("is not decoded", sub () { i.readFile(h.value); }, h.key);
+                assertUntrusted("is not decoded", sub () { i.pingFile(h.value); }, h.key);
+            }
+            assertEq(1, i.numberImages());
+        }
+        # the format's name is in the message
+        assertUntrusted("'SVG'", sub () { MagickImage::loadUntrustedData(refused_data.SVG); }, "SVG");
+
+        # the name of a file that is read has no special characters
+        mkdir(dir + "/names");
+        foreach string name in ("50%d.png", "a[0]", "png:x", "@x", "|x") {
+            string file = writeTestFile("names/" + name, png_data);
+            assertEq(8, MagickImage::loadUntrustedFile(file).width(), name);
+            assertThrows("IMAGEMAGICK-ERROR", sub () { MagickImage::loadUntrustedFile("png:" + file); });
+        }
+        # the name of a file that is written is given to ImageMagick
+        chdir(dir + "/cwd");
+        foreach string name in ("png:out", "@out", "out%d.png", "out[0]", "|cat > out", "-") {
+            assertUntrusted("file name", sub () { img.writeFile(name); }, name);
+            assertUntrusted("file name", sub () { img.writeFiles(name); }, name);
+        }
+        assertEq(("PNG:",), (new Dir()).listDirs() + (new Dir()).listFiles());
+
+        # text and output
+        foreach string font in ("^Helvetica", "-*-fixed-*") {
+            assertUntrusted("font", sub () { img.annotate("x", 1.0, 5.0, 0.0, font); }, font);
+            MagickDrawing dw();
+            dw.setFont(font);
+            dw.annotation(1.0, 5.0, "x");
+            assertUntrusted("font", sub () { img.draw(dw); }, font);
+        }
+        assertUntrusted("not written in format 'HTML'", sub () { img.toData("HTML"); }, "HTML");
+        assertUntrusted("not written in format 'HTML'", sub () { img.setFormat("HTML"); img.toData(); }, "HTML");
+        foreach code write in ((
+            sub () { img.writeFile(dir + "/untrusted-out"); },
+            sub () { img.writeFiles(dir + "/untrusted-out"); },
+        )) {
+            assertUntrusted("not written in format 'HTML'", write, "HTML");
+            assertFalse(is_file(dir + "/untrusted-out"));
+        }
+        img.setFormat("PNG");
+        img.writeFile(dir + "/untrusted-out.png");
+        assertEq(8, (new MagickImage(dir + "/untrusted-out.png")).width());
+        img.writeFiles(dir + "/untrusted-out-2.png");
+        assertEq(8, (new MagickImage(dir + "/untrusted-out-2.png")).width());
+
+        # restricted code gets its own error, as before
+        foreach string kind in (RestrictedKinds) {
+            Program p = getProgram(kind, "ast");
+            assertRegex("^PERMISSION-DENIED: ", p.callFunction("untrusted", refused_data.SVG), kind);
+            assertEq("ok", p.callFunction("untrusted", png_data), kind);
+        }
+    }
+
+    #! all actions that read an image refuse the same formats for every caller: also for unrestricted code
+    private testRequestImages() {
+        string svg_file = refused_files.SVG;
+        binary svg = refused_data.SVG;
+        int count = 0;
+        AbstractDataProvider root = new ImageMagickDataProvider();
+        list<AbstractDataProvider> todo = (root,);
+        while (todo) {
+            AbstractDataProvider dp = shift todo;
+            *list<string> children = dp.getChildProviderNames();
+            if (children) {
+                todo += map dp.getChildProviderEx($1), children;
+                continue;
+            }
+            hash<string, AbstractDataField> fields = dp.getRequestType().getFields();
+            hash<auto> req = getRequiredFields(fields);
+            if (fields.overlay_data) {
+                req.overlay_data = png_data;
+            }
+            ++count;
+            foreach hash<auto> i in (({"data": svg}, {"input_path": svg_file}, {"location": "file://" + svg_file},
+                    {"data": binary(PsData)}, {"input_path": ps_png_file})) {
+                assertUntrusted("is not decoded from an untrusted source", sub () { dp.doRequest(req + i); },
+                    dp.getName() + " " + i.firstKey());
+            }
+        }
+        # all that are in the module's directory
+        Dir d();
+        d.chdir(qlib_dir);
+        list<string> files = select d.listFiles("\\.qc$"), ReadOnlyFile::readTextFile(d.path() + "/" + $1)
+            =~ /ImageMagickImageActionBase::loadImage\(req\)/;
+        assertGt(50, count);
+        assertEq(files.size(), count);
+
+        # the second image
+        AbstractDataProvider composite = root.getChildProviderEx("image").getChildProviderEx("composite");
+        foreach hash<auto> i in (({"overlay_data": svg}, {"overlay_path": svg_file},
+                {"overlay_location": "file://" + svg_file})) {
+            assertUntrusted("is not decoded", sub () { composite.doRequest({"data": png_data} + i); }, i.firstKey());
+        }
+        assertEq(8, composite.doRequest({"data": png_data, "overlay_data": png_data}).width);
+    }
+
+    #! the files of a request are refused for a provider that belongs to a sandbox without files, whoever calls it
+    private testRequestFiles() {
+        SandboxManager sm();
+        sm.setFilesystemDefaultPolicy(False);
+        Program p(PO_NEW_STYLE);
+        p.setSandboxManager(sm);
+        code<AbstractDataProvider(string)> make = AbstractDataProvider sub (string name) {
+            return SandboxManager::callGoverned(AbstractDataProvider sub () {
+                return (new ImageMagickDataProvider()).getChildProviderEx("image").getChildProviderEx(name);
+            }, p);
+        };
+        AbstractDataProvider resize = make("resize");
+        AbstractDataProvider composite = make("composite");
+        hash<auto> size = {"width": 4, "height": 4};
+        # data in, data out
+        assertEq(4, resize.doRequest(size + {"data": png_data}).width);
+
+        string out = dir + "/sandbox-out.png";
+        foreach hash<auto> req in ((
+            size + {"input_path": png_file},
+            size + {"location": "file://" + png_file},
+            size + {"data": png_data, "output_path": out},
+            size + {"data": png_data, "output_location": "file://" + out},
+        )) {
+            assertThrows("FILESYSTEM-ACCESS-DENIED", sub () { resize.doRequest(req); }, NOTHING,
+                (keys (req - ("data", "width", "height"))).join(","));
+        }
+        foreach hash<auto> req in (({"overlay_path": png_file}, {"overlay_location": "file://" + png_file})) {
+            assertThrows("FILESYSTEM-ACCESS-DENIED", sub () { composite.doRequest({"data": png_data} + req); });
+        }
+        assertFalse(exists hstat(out));
+
+        # the same requests for the host's own provider
+        resize = (new ImageMagickDataProvider()).getChildProviderEx("image").getChildProviderEx("resize");
+        assertEq(4, resize.doRequest(size + {"input_path": png_file, "output_path": out}).width);
+        assertTrue(exists hstat(out));
+    }
+
+    #! returns values for the required fields of a request, but for the image
+    private hash<auto> getRequiredFields(hash<string, AbstractDataField> fields) {
+        hash<auto> rv = {};
+        foreach hash<auto> i in (fields.pairIterator()) {
+            if (!i.value.isMandatory() || i.key == "data" || i.key == "input_path" || i.key == "location") {
+                continue;
+            }
+            *list<hash<AllowedValueInfo>> allowed = i.value.getAllowedValues();
+            if (allowed) {
+                rv{i.key} = allowed[0].value;
+                continue;
+            }
+            switch (i.value.getType().getBaseTypeCode()) {
+                case NT_INT: rv{i.key} = 1; break;
+                case NT_FLOAT: rv{i.key} = 1.0; break;
+                case NT_BOOLEAN: rv{i.key} = True; break;
+                case NT_BINARY: rv{i.key} = <00>; break;
+                case NT_LIST: rv{i.key} = (); break;
+                default: rv{i.key} = "red"; break;
+            }
+        }
+        return rv;
+    }
+
+    #! what a request says about formats, files and fonts starts no program and opens no other file
+    private testRequestFormats() {
+        AbstractDataProvider root = new ImageMagickDataProvider();
+        AbstractDataProvider convert = root.getChildProviderEx("convert").getChildProviderEx("format");
+        AbstractDataProvider resize = root.getChildProviderEx("image").getChildProviderEx("resize");
+        hash<auto> size = {"data": png_data, "width": 4, "height": 4};
+        assertEq("JPEG", convert.doRequest({"data": png_data, "format": "JPEG"}).format);
+        # all formats that the action offers are written by ImageMagick itself; an encoder can be missing
+        foreach auto format in (map $1.value, ImageFormatAllowedValues) {
+            try {
+                assertGt(0, convert.doRequest({"data": png_data, "format": format}).data.size(), format);
+            } catch (hash<ExceptionInfo> ex) {
+                assertEq("IMAGEMAGICK-ERROR", ex.err, format + ex.desc);
+                assertRegex("no encode delegate", ex.desc, format);
+            }
+            assertTrue(inlist(format, WrittenFormats), format);
+        }
+        chdir(dir + "/cwd");
+        foreach string name in ("png:out", "|cat > out", "-", "out%d.png") {
+            assertUntrusted("file name", sub () { resize.doRequest(size + {"output_path": name}); }, name);
+        }
+        assertEq(("PNG:",), (new Dir()).listDirs() + (new Dir()).listFiles());
+
+        AbstractDataProvider annotate = root.getChildProviderEx("image").getChildProviderEx("annotate");
+        AbstractDataProvider draw = root.getChildProviderEx("image").getChildProviderEx("draw");
+        foreach string font in ("^Helvetica", "-*-fixed-*") {
+            assertUntrusted("font", sub () {
+                annotate.doRequest({"data": png_data, "text": "x", "x": 1.0, "y": 5.0, "font": font});
+            }, font);
+            assertUntrusted("font", sub () {
+                draw.doRequest({"data": png_data, "font": font, "operations": ({"type": "text", "x": 1.0, "y": 5.0,
+                    "text": "x"},)});
+            }, font);
+        }
+    }
+
+    #! returns the names in a directory
+    private static list<string> names(string path) {
+        Dir d();
+        d.chdir(path);
+        return sort(d.listFiles() + d.listDirs());
+    }
+
+    #! for restricted code and images from untrusted sources, a format writes the given file, and no other one
+    private testWrittenFormats() {
+        string out = dir + "/written";
+        mkdir(out);
+        string cwd = dir + "/written-cwd";
+        mkdir(cwd);
+        string old = getcwd();
+        chdir(cwd);
+        on_exit chdir(old);
+        MagickImage img = MagickImage::loadUntrustedData(png_data);
+        AbstractDataProvider root = new ImageMagickDataProvider();
+        AbstractDataProvider resize = root.getChildProviderEx("image").getChildProviderEx("resize");
+        hash<auto> req = {"data": png_data, "width": 4, "height": 4};
+        int written = 0;
+        foreach string format in (WrittenFormats) {
+            if (!known_formats{format}) {
+                continue;
+            }
+            string file = "o." + format.lwr();
+            foreach string op in ("format", "ending", "writeFiles", "action") {
+                string label = format + " " + op;
+                try {
+                    switch (op) {
+                        case "format":
+                            img.setFormat(format);
+                            img.writeFile(out + "/" + file);
+                            break;
+                        case "ending":
+                            img.setFormat("PNG");
+                            img.writeFile(out + "/" + file);
+                            break;
+                        case "writeFiles":
+                            img.setFormat(format);
+                            img.writeFiles(out + "/" + file);
+                            break;
+                        case "action":
+                            resize.doRequest(req + {"output_path": out + "/" + file});
+                            break;
+                    }
+                    ++written;
+                } catch (hash<ExceptionInfo> ex) {
+                    # this ImageMagick has no encoder for it
+                    assertEq("IMAGEMAGICK-ERROR", ex.err, label + " " + ex.desc);
+                    assertRegex("no encode delegate", ex.desc, label);
+                    map unlink(out + "/" + $1), names(out);
+                    continue;
+                }
+                assertEq((file,), names(out), label);
+                assertEq((), names(cwd), label);
+                unlink(out + "/" + file);
+            }
+        }
+        assertGt(200, written);
+
+        # all others are refused: several files, other programs, a display
+        foreach string format in ("HTML", "HTM", "SHTML", "MPC", "SVG", "MSVG", "MP4", "X", "TXT", "INFO", "JSON",
+            "MVG", "PRINT", "SHOW", "HISTOGRAM") {
+            if (!known_formats{format}) {
+                continue;
+            }
+            string path = out + "/o." + format.lwr();
+            assertUntrusted("not written in format '" + format + "'", sub () { img.toData(format); }, format);
+            img.setFormat(format);
+            foreach string file in (path, out + "/o") {
+                assertUntrusted("not written in format", sub () { img.writeFile(file); }, format);
+                assertUntrusted("not written in format", sub () { img.writeFiles(file); }, format);
+            }
+            img.setFormat("PNG");
+            # the ending alone; some formats are only used by their name
+            assertThrows("IMAGEMAGICK-FORMAT-ERROR", sub () { img.writeFile(out + "/o.html"); });
+            foreach string kind in (RestrictedKinds) {
+                assertRegex("^PERMISSION-DENIED: .*'" + format + "'",
+                    getProgram(kind, "ast").callFunction("to_data", format), kind + " " + format);
+            }
+        }
+        foreach string file in ("o.html", "o.htm", "o.shtml", "o.mpc", "o.svg") {
+            assertUntrusted("that of the output file", sub () { img.writeFile(out + "/" + file); }, file);
+            assertUntrusted("that of the output file", sub () { img.writeFiles(out + "/" + file); }, file);
+            assertThrows("IMAGEMAGICK-FORMAT-ERROR", sub () {
+                resize.doRequest(req + {"output_path": out + "/" + file});
+            }, NOTHING, file);
+            assertThrows("IMAGEMAGICK-FORMAT-ERROR", sub () {
+                resize.doRequest(req + {"output_path": out + "/" + file, "output_format": "PNG"});
+            }, NOTHING, file);
+        }
+        assertEq((), names(out));
+        assertEq((), names(cwd));
+
+        # an ending that is no format: the image is written in its own format
+        img.setFormat("GIF");
+        foreach string file in ("o.data", "o") {
+            img.writeFile(out + "/" + file);
+            assertEq("GIF", (new MagickImage(File::readBinaryFile(out + "/" + file))).format(), file);
+            unlink(out + "/" + file);
+        }
+        # an image in a refused format can be written in another one
+        MagickImage svg(8, 8, "red");
+        svg.setFormat("HTML");
+        svg = MagickImage::loadUntrustedData(svg.toData("PNG"));
+        svg.setFormat("HTML");
+        assertGt(0, svg.toData("PNG").size());
+        svg.writeFile(out + "/o.png");
+        assertEq(("o.png",), names(out));
+        unlink(out + "/o.png");
+        # the host's own images are written in all formats
+        assertGt(0, (new MagickImage(8, 8, "red")).toData("TXT").size());
+    }
+
+    #! each of the numbered files is checked if there are several images
+    private testNumberedFiles() {
+        string out = dir + "/numbered";
+        mkdir(out);
+        SandboxManager sm();
+        sm.setFilesystemDefaultPolicy(False);
+        sm.addFilesystemAllowedPath(out, QSEC_ALL);
+        sm.addFilesystemDeniedPath(out + "/a-2.png");
+        sm.addFilesystemDeniedPath(out + "/b-1");
+        sm.addFilesystemDeniedPath(out + "/a-1.gif");
+        Program p(PO_NEW_STYLE);
+        p.setSandboxManager(sm);
+        # writes three images, and returns the error, if there is one, and the files
+        code<auto(string, bool)> write = auto sub (string name, bool adjoin) {
+            string err = "ok";
+            SandboxManager::callGoverned(auto sub () {
+                MagickImage img(4, 4, "red");
+                img.readData(png_data);
+                img.readData(png_data);
+                img.setFormat("PNG");
+                try {
+                    img.writeFiles(out + "/" + name, adjoin);
+                } catch (hash<ExceptionInfo> ex) {
+                    err = ex.err;
+                }
+            }, p);
+            list<string> files = names(out);
+            map unlink(out + "/" + $1), files;
+            return (err,) + files;
+        };
+        assertEq(("ok", "c-0.png", "c-1.png", "c-2.png"), write("c.png", True));
+        assertEq(("ok", "c-0.png", "c-1.png", "c-2.png"), write("c.png", False));
+        # nothing is written if one is denied
+        assertEq(("FILESYSTEM-ACCESS-DENIED",), write("a.png", True));
+        assertEq(("FILESYSTEM-ACCESS-DENIED",), write("a.png", False));
+        assertEq(("FILESYSTEM-ACCESS-DENIED",), write("b", False));
+        # one file with all images
+        assertEq(("ok", "a.gif"), write("a.gif", True));
+        assertEq(("FILESYSTEM-ACCESS-DENIED",), write("a.gif", False));
+
+        # images that the host has selected from a file keep their numbers
+        MagickImage three(png_data);
+        three.readData(png_data);
+        three.readData(png_data);
+        three.writeFiles(dir + "/three.gif", True);
+        foreach hash<auto> i in (({"name": "c", "result": ("ok", "c-0.png", "c-2.png")},
+            {"name": "a", "result": ("FILESYSTEM-ACCESS-DENIED",)})) {
+            MagickImage selected(dir + "/three.gif[0,2]");
+            selected.setFormat("PNG");
+            string err = "ok";
+            SandboxManager::callGoverned(auto sub () {
+                try {
+                    selected.writeFiles(out + "/" + i.name + ".png", False);
+                } catch (hash<ExceptionInfo> ex) {
+                    err = ex.err;
+                }
+            }, p);
+            list<string> files = names(out);
+            map unlink(out + "/" + $1), files;
+            assertEq(i.result, (err,) + files, i.name);
         }
     }
 
@@ -554,6 +995,11 @@ string sub write_file(string op, string path) {
                     sprintf("%s to data %s %s", kind, format, mode));
             }
             assertEq("ok", p.callFunction("to_data", "JPEG"), sprintf("%s to JPEG data %s", kind, mode));
+            # SVG data is written with a delegate if one is configured
+            if (encode_delegates.trace) {
+                assertRegex("^PERMISSION-DENIED:", p.callFunction("to_data", "SVG"),
+                    sprintf("%s to SVG data %s", kind, mode));
+            }
         }
         foreach string kind in (FileKinds) {
             Program p = getProgram(kind, mode);

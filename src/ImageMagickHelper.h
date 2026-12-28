@@ -241,6 +241,16 @@ DLLLOCAL int checkCallerPath(const char* path, ExceptionSink* xsink);
 */
 DLLLOCAL int checkFontName(const char* font, const char* what, ExceptionSink* xsink);
 
+//! Why only some formats are used in a call
+enum FormatRule {
+    //! all formats are used
+    FR_NONE,
+    //! the image comes from an untrusted source (MagickImage::loadUntrustedData(), MagickImage::loadUntrustedFile())
+    FR_IMAGE,
+    //! the calling code is restricted from formats (callerRestrictsFormats())
+    FR_CALLER,
+};
+
 //! Refuses a font that names a file if the calling code may not read the file
 /** ImageMagick reads a font that names an existing file as that file, before it looks the name up among the
     registered fonts, and \c "@" introduces a file: a font that starts with \c "@" or \c "~", contains a path
@@ -253,12 +263,14 @@ DLLLOCAL int checkFontName(const char* font, const char* what, ExceptionSink* xs
 DLLLOCAL int checkFontAccess(const char* font, ExceptionSink* xsink);
 
 //! Refuses, for restricted calling code, a file name whose ImageMagick syntax selects a format or opens another file
-/** Called for code that a sandbox governs or that is restricted from formats (callerRestrictsFormats()): a coder
-    prefix (\c "png:file"), a list file (\c "@file") and a scene or size suffix (\c "file[0]")
+/** Called for code that a sandbox governs or that is restricted from formats (callerRestrictsFormats()), and for an
+    image from an untrusted source: a coder prefix (\c "png:file"), a list file (\c "@file"), a scene or size suffix
+    (\c "file[0]"), a \c "%" escape, and the names of standard input and output (\c "-") and of a command (\c "|cmd")
 
-    @return 0 if the name can be used, -1 if \c FILESYSTEM-ACCESS-DENIED was raised
+    @return 0 if the name can be used, -1 if \c FILESYSTEM-ACCESS-DENIED (FR_CALLER) or \c IMAGEMAGICK-FORMAT-ERROR
+    (FR_IMAGE) was raised
 */
-DLLLOCAL int checkMagickFileName(const char* path, ExceptionSink* xsink);
+DLLLOCAL int checkMagickFileName(const char* path, FormatRule rule, ExceptionSink* xsink);
 
 //! the functional domains whose restriction makes the calling code restricted from formats that ImageMagick decodes
 //! with external programs or whose data names other files (module-imagemagick#13)
@@ -304,16 +316,23 @@ DLLLOCAL bool isHeifFormat(const char* magick);
 
     @param magick the format, as returned by getDecodeFormat()
 
-    @return 0 if the format can be decoded, -1 if \c PERMISSION-DENIED or \c IMAGEMAGICK-ERROR (no format) was raised
-*/
-DLLLOCAL int checkDecodeFormat(const char* magick, ExceptionSink* xsink);
+    @param rule why the format is checked: FR_CALLER or FR_IMAGE
 
-//! Refuses, for restricted calling code, an output format that ImageMagick encodes with an external program
-/** @param magick the format; an empty format is not checked
-
-    @return 0 if the format can be used, -1 if \c PERMISSION-DENIED was raised
+    @return 0 if the format can be decoded, -1 if \c PERMISSION-DENIED (FR_CALLER), \c IMAGEMAGICK-FORMAT-ERROR
+    (FR_IMAGE) or \c IMAGEMAGICK-ERROR (no format) was raised
 */
-DLLLOCAL int checkEncodeFormat(const char* magick, ExceptionSink* xsink);
+DLLLOCAL int checkDecodeFormat(const char* magick, FormatRule rule, ExceptionSink* xsink);
+
+//! Refuses an output format that is not in the list of those that are written
+/** @param magick the format
+    @param what what has given the format, for the message
+    @param rule why the format is checked: FR_CALLER or FR_IMAGE
+
+    @return 1 if ImageMagick writes this format, 0 if there is no such format or no encoder for it, so that ImageMagick
+    looks for another one, -1 if \c PERMISSION-DENIED (FR_CALLER) or \c IMAGEMAGICK-FORMAT-ERROR
+    (FR_IMAGE) was raised
+*/
+DLLLOCAL int checkEncodeFormat(const char* magick, const char* what, FormatRule rule, ExceptionSink* xsink);
 
 //! Reads a regular file into memory
 /** @return 0 if the file was read, -1 if an exception was raised
@@ -382,10 +401,12 @@ DLLLOCAL bool haveFreetype();
 
     @param font the font, if any
     @param text true if text is rendered (else only the font's name is checked)
+    @param untrusted true if the image that is drawn on comes from an untrusted source
 
-    @return 0 if the font can be used, -1 if \c PERMISSION-DENIED was raised
+    @return 0 if the font can be used, -1 if \c PERMISSION-DENIED (the calling code is restricted) or
+    \c IMAGEMAGICK-FORMAT-ERROR (the image) was raised
 */
-DLLLOCAL int checkFontRenderer(const char* font, bool text, ExceptionSink* xsink);
+DLLLOCAL int checkFontRenderer(const char* font, bool text, bool untrusted, ExceptionSink* xsink);
 
 //! Destroys a MagickWand when it goes out of scope
 typedef std::unique_ptr<MagickWand, MagickWand* (*)(MagickWand*)> MagickWandHolder;

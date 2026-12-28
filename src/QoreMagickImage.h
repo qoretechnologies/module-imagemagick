@@ -39,10 +39,15 @@
 class QoreMagickImage : public AbstractPrivateData {
 public:
     //! Constructor from file path
-    DLLLOCAL QoreMagickImage(const char* path, ExceptionSink* xsink);
+    /** @param untrusted true if the file comes from an untrusted source: the object uses only some formats then,
+        whatever the calling code may use
+    */
+    DLLLOCAL QoreMagickImage(const char* path, ExceptionSink* xsink, bool untrusted = false);
 
     //! Constructor from binary data
-    DLLLOCAL QoreMagickImage(const BinaryNode* data, ExceptionSink* xsink);
+    /** @param untrusted true if the data comes from an untrusted source, as above
+    */
+    DLLLOCAL QoreMagickImage(const BinaryNode* data, ExceptionSink* xsink, bool untrusted = false);
 
     //! Constructor from binary data with explicit format
     DLLLOCAL QoreMagickImage(const BinaryNode* data, const char* format, ExceptionSink* xsink);
@@ -215,6 +220,9 @@ public:
 
 private:
     MagickWand* wand;
+
+    //! true if the image comes from an untrusted source: only some formats are read and written then
+    bool untrusted = false;
     mutable QoreThreadLock lock;
     //! Stops a call that is cancelled or reaches the time limit
     ImageMonitor monitor;
@@ -243,17 +251,28 @@ private:
 
         @param path the file that the image is written to, if any
         @param all true if all images are written
+        @param rule the rule for the formats of the call
 
-        @return 0 if the format can be used, -1 if \c PERMISSION-DENIED was raised
+        @return 0 if the format can be used, -1 if an exception was raised
     */
-    DLLLOCAL int checkOutputFormat(const char* path, bool all, ExceptionSink* xsink);
+    DLLLOCAL int checkOutputFormat(const char* path, bool all, FormatRule rule, ExceptionSink* xsink);
+
+    //! Checks the names of the files that writeFiles() makes if each image gets its own, for a sandbox
+    /** The lock must be held
+
+        @return 0 if they can be written, -1 if an exception was raised
+    */
+    DLLLOCAL int checkNumberedFiles(const char* path, bool adjoin, ExceptionSink* xsink);
 
     //! Refuses an image with a montage directory (read from MIFF data), for restricted calling code
     /** The lock must be held
 
-        @return 0 if no image has a directory, -1 if \c PERMISSION-DENIED was raised
+        @return 0 if no image has a directory, -1 if an exception was raised
     */
-    DLLLOCAL int checkNoDirectory(ExceptionSink* xsink);
+    DLLLOCAL int checkNoDirectory(FormatRule rule, ExceptionSink* xsink);
+
+    //! Returns the rule for the formats of a call of this object
+    DLLLOCAL FormatRule getFormatRule() const;
 };
 
 #endif // _QORE_IMAGEMAGICK_QOREMAGICKIMAGE_H
