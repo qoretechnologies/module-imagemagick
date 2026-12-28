@@ -264,6 +264,11 @@ private:
     */
     DLLLOCAL int checkNumberedFiles(const char* path, bool adjoin, ExceptionSink* xsink);
 
+    //! Sets the format of the current image; the lock must be held
+    /** @return 0 for OK, -1 if an exception was raised: ImageMagick does not know the format
+    */
+    DLLLOCAL int setImageFormat(const char* format, ExceptionSink* xsink);
+
     //! Refuses an image with a montage directory (read from MIFF data), for restricted calling code
     /** The lock must be held
 

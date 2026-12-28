@@ -331,6 +331,8 @@ string sub write_file(string op, string path) {
         addTestCase("formats of requests", \testRequestFormats());
         addTestCase("formats that are written", \testWrittenFormats());
         addTestCase("numbered files", \testNumberedFiles());
+        addTestCase("unknown formats", \testUnknownFormats());
+        addTestCase("drawn texts", \testTexts());
         addTestCase("files of requests in a sandbox", \testRequestFiles());
         foreach string mode in (keys Modes) {
             string m = mode;
@@ -573,7 +575,7 @@ string sub write_file(string op, string path) {
                 assertGt(0, convert.doRequest({"data": png_data, "format": format}).data.size(), format);
             } catch (hash<ExceptionInfo> ex) {
                 assertEq("IMAGEMAGICK-ERROR", ex.err, format + ex.desc);
-                assertRegex("no encode delegate", ex.desc, format);
+                assertRegex("no encode delegate|has no format", ex.desc, format);
             }
             assertTrue(inlist(format, WrittenFormats), format);
         }
@@ -771,6 +773,67 @@ string sub write_file(string op, string path) {
             list<string> files = names(out);
             map unlink(out + "/" + $1), files;
             assertEq(i.result, (err,) + files, i.name);
+        }
+    }
+
+    private testUnknownFormats() {
+        foreach MagickImage img in ((new MagickImage(png_data), MagickImage::loadUntrustedData(png_data))) {
+            foreach string format in ("NOFORMAT", "MP3") {
+                assertThrows("IMAGEMAGICK-ERROR", "has no format '" + format + "'", sub () { img.toData(format); });
+                assertThrows("IMAGEMAGICK-ERROR", "has no format '" + format + "'", sub () { img.setFormat(format); });
+            }
+            assertEq("PNG", img.format());
+            assertEq(png_data.substr(0, 8), img.toData().substr(0, 8));
+        }
+        foreach string kind in (RestrictedKinds) {
+            assertRegex("^IMAGEMAGICK-ERROR: .*has no format",
+                getProgram(kind, "ast").callFunction("to_data", "NOFORMAT"));
+        }
+    }
+
+    #! a text is only a text, with all versions of ImageMagick
+    private testTexts() {
+        MagickImage blank(200, 40, "white");
+        binary white = blank.toData("PNG");
+        AbstractDataProvider root = new ImageMagickDataProvider();
+        AbstractDataProvider annotate = root.getChildProviderEx("image").getChildProviderEx("annotate");
+        AbstractDataProvider draw = root.getChildProviderEx("image").getChildProviderEx("draw");
+        hash<string, code<string(string)>> calls = {
+            "annotate action": string sub (string text) {
+                return (new MagickImage(annotate.doRequest({"data": white, "x": 5.0, "y": 20.0, "output_format": "PNG",
+                    "text": text}).data)).signature();
+            },
+            "draw action": string sub (string text) {
+                return (new MagickImage(draw.doRequest({"data": white, "output_format": "PNG",
+                    "operations": ({"type": "text", "x": 5.0, "y": 20.0, "text": text},)}).data)).signature();
+            },
+            "annotate()": string sub (string text) {
+                MagickImage img(200, 40, "white");
+                img.annotate(text, 5.0, 20.0);
+                return img.signature();
+            },
+            "annotation()": string sub (string text) {
+                MagickImage img(200, 40, "white");
+                MagickDrawing dw();
+                dw.annotation(5.0, 20.0, text);
+                img.draw(dw);
+                return img.signature();
+            },
+        };
+        string file = writeTestFile("text", binary("another text"));
+        # if the first text were replaced, it would look as the second one
+        list<list<string>> texts = (
+            ("@" + file, "another text"), ("%w", "200"), ("%[fx:1+1]", "2"), ("a%%", "a%"),
+            ("100%discount", "100iscount"),
+            ("&lt;", "<"), ("&amp;", "&"), ("a\\\\b", "a\\b"), ("a\\nb", "a\nb"), ("%", ""), ("\\", ""), ("&", ""),
+        );
+        foreach hash<auto> i in (calls.pairIterator()) {
+            code<string(string)> call = i.value;
+            foreach list<string> t in (texts) {
+                assertNeq(call(t[1]), call(t[0]), i.key + " " + t[0]);
+            }
+            # ordinary texts are drawn as before
+            assertEq(call("plain"), call("plain"), i.key);
         }
     }
 

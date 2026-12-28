@@ -47,6 +47,8 @@
       @ref Qore::ImageMagick::MagickImage::writeFiles() "MagickImage::writeFiles()" makes
     - the file names \c "-" and those that start with \c "|" are refused for restricted code, as other names with a meaning
       for ImageMagick are; use \c "./-" for a file with such a name
+    - @ref Qore::ImageMagick::MagickImage::toData() "MagickImage::toData()" raises \c IMAGEMAGICK-ERROR for a format
+      that ImageMagick does not know; it returned data in the image's old format
     - added limits for the memory, the files, the size, the number, the metadata and the processing time of images,
       which are refused with \c IMAGEMAGICK-LIMIT-ERROR (see @ref imagemagicklimits,
       @ref Qore::ImageMagick::MagickImage::getLimits() "MagickImage::getLimits()" and

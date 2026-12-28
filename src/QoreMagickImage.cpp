@@ -463,6 +463,18 @@ int QoreMagickImage::checkNumberedFiles(const char* path, bool adjoin, Exception
     return 0;
 }
 
+int QoreMagickImage::setImageFormat(const char* format, ExceptionSink* xsink) {
+    if (MagickSetImageFormat(wand, format) == MagickFalse) {
+        if (!checkStopped(xsink)) {
+            MagickClearException(wand);
+            xsink->raiseException("IMAGEMAGICK-ERROR", "error setting image format: ImageMagick has no format '%s'",
+                format);
+        }
+        return -1;
+    }
+    return 0;
+}
+
 QoreMagickImage::QoreMagickImage(const char* path, ExceptionSink* xsink, bool untrusted) : wand(NewMagickWand()),
         untrusted(untrusted) {
     setupProgressMonitor();
@@ -646,7 +658,12 @@ BinaryNode* QoreMagickImage::toDataWithFormat(const char* format, ExceptionSink*
     ImageCallLocker al(lock, monitor);
     // Save current format
     char* old_format = MagickGetImageFormat(wand);
-    MagickSetImageFormat(wand, format);
+    if (setImageFormat(format, xsink)) {
+        if (old_format) {
+            MagickRelinquishMemory(old_format);
+        }
+        return nullptr;
+    }
     size_t length;
     // only formats that ImageMagick writes itself and to one file (module-imagemagick#13)
     FormatRule rule = getFormatRule();
@@ -698,7 +715,7 @@ QoreStringNode* QoreMagickImage::getFormat(ExceptionSink* xsink) {
 
 void QoreMagickImage::setFormat(const char* format, ExceptionSink* xsink) {
     ImageCallLocker al(lock, monitor);
-    checkOpResult(MagickSetImageFormat(wand, format), "error setting image format", xsink);
+    setImageFormat(format, xsink);
 }
 
 int64 QoreMagickImage::getDepth(ExceptionSink* xsink) {
