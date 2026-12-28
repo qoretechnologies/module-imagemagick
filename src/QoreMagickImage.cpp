@@ -26,6 +26,7 @@
 
 #include "QoreMagickImage.h"
 
+#include <sys/stat.h>
 #include <climits>
 #include <cmath>
 
@@ -125,8 +126,20 @@ static MagickSizeType countWebPImages(const void* data, size_t len) {
     return count;
 }
 
-//! pings the images of a file
+//! returns true if an image needs an alpha channel for the color
+static bool hasAlpha(const PixelWand* color) {
+    PixelInfo info;
+    GetPixelInfo(nullptr, &info);
+    PixelGetMagickColor(color, &info);
+    return info.alpha_trait != UndefinedPixelTrait;
+}
+
+//! pings the images of a regular file; what is read from anything else, such as a pipe, cannot be read again
 static Image* pingPath(ImageInfo* info, const char* path, ExceptionInfo* ex) {
+    struct stat sbuf;
+    if (stat(path, &sbuf) || !S_ISREG(sbuf.st_mode)) {
+        return nullptr;
+    }
     CopyMagickString(info->filename, path, MagickPathExtent);
     return PingImage(info, ex);
 }
@@ -206,12 +219,13 @@ static MagickWand* readImages(const ImageSource& src, FormatRule rule, bool ping
         ExceptionInfoHolder ping_ex;
         list.images = src.data ? PingBlob(info.get(), src.data, src.len, ping_ex.get())
             : pingPath(info.get(), src.path, ping_ex.get());
-        double pixels = 0;
+        double bytes = 0;
         for (Image* image = list.images; image; image = GetNextImageInList(image)) {
-            pixels += static_cast<double>(image->columns) * static_cast<double>(image->rows)
-                * static_cast<double>(std::max(GetPixelChannels(image), size_t(1)));
+            NewImages images(image);
+            images.add(images.columns, images.rows);
+            bytes += images.getSize() + getPaletteSize(image);
         }
-        if (monitor.check(xsink) || checkImageMemory(pixels, 1, xsink)) {
+        if (monitor.check(xsink) || checkImageMemory(bytes, xsink)) {
             return nullptr;
         }
         if (list.images) {
@@ -546,8 +560,9 @@ QoreMagickImage::QoreMagickImage(size_t width, size_t height, const char* backgr
     setupProgressMonitor();
     ImageCall call(monitor);
     PixelWandHelper pw(background);
-    if (account.set(getExtraMemory(nullptr), xsink)
-        || checkImageMemory(static_cast<double>(width) * static_cast<double>(height), 3, xsink)) {
+    NewImages images(nullptr, pw.get());
+    images.add(static_cast<double>(width), static_cast<double>(height));
+    if (account.set(getExtraMemory(nullptr), xsink) || images.check(xsink)) {
         return;
     }
     checkOpResult(MagickNewImage(wand, width, height, pw), "error creating new image", xsink);
@@ -583,8 +598,9 @@ int QoreMagickImage::addExtraMemory(size_t bytes, ExceptionSink* xsink) {
 }
 
 int QoreMagickImage::checkNewSize(double width, double height, ExceptionSink* xsink) {
-    const Image* image = GetImageFromMagickWand(wand);
-    return image ? checkImageMemory(width * height, GetPixelChannels(image), xsink) : 0;
+    NewImages images(GetImageFromMagickWand(wand));
+    images.add(width, height);
+    return images.check(xsink);
 }
 
 MagickWand* QoreMagickImage::cloneWand() const {
@@ -1026,7 +1042,9 @@ void QoreMagickImage::resize(int64 width, int64 height, const char* filter, Exce
     if (*xsink) {
         return;
     }
-    if (checkNewSize(static_cast<double>(width), static_cast<double>(height), xsink)) {
+    NewImages images(GetImageFromMagickWand(wand));
+    images.addResized(static_cast<double>(width), static_cast<double>(height));
+    if (images.check(xsink)) {
         return;
     }
     checkOpResult(MagickResizeImage(wand, static_cast<size_t>(width), static_cast<size_t>(height), ft),
@@ -1043,7 +1061,14 @@ void QoreMagickImage::scale(int64 width, int64 height, ExceptionSink* xsink) {
 
 void QoreMagickImage::thumbnail(int64 width, int64 height, ExceptionSink* xsink) {
     ImageCallLocker al(lock, monitor);
-    if (checkNewSize(static_cast<double>(width), static_cast<double>(height), xsink)) {
+    NewImages images(GetImageFromMagickWand(wand));
+    if (images.columns > 2.0 * static_cast<double>(width) && images.rows > 2.0 * static_cast<double>(height)) {
+        // the image is made smaller in steps
+        images.add(static_cast<double>(width), static_cast<double>(height));
+    } else {
+        images.addResized(static_cast<double>(width), static_cast<double>(height));
+    }
+    if (images.check(xsink)) {
         return;
     }
     checkOpResult(MagickThumbnailImage(wand, static_cast<size_t>(width), static_cast<size_t>(height)), "error creating thumbnail", xsink);
@@ -1074,8 +1099,9 @@ void QoreMagickImage::resample(double x_res, double y_res, const char* filter, E
     double x = 0, y = 0;
     MagickGetImageResolution(wand, &x, &y);
     // as in ResampleImage()
-    if (checkNewSize(MagickGetImageWidth(wand) * x_res / (x > 0 ? x : 72.0),
-        MagickGetImageHeight(wand) * y_res / (y > 0 ? y : 72.0), xsink)) {
+    NewImages images(GetImageFromMagickWand(wand));
+    images.addResized(images.columns * x_res / (x > 0 ? x : 72.0), images.rows * y_res / (y > 0 ? y : 72.0));
+    if (images.check(xsink)) {
         return;
     }
     checkOpResult(MagickResampleImage(wand, x_res, y_res, ft), "error resampling image", xsink);
@@ -1084,7 +1110,17 @@ void QoreMagickImage::resample(double x_res, double y_res, const char* filter, E
 void QoreMagickImage::liquidRescale(int64 width, int64 height, double delta_x, double rigidity,
                                     ExceptionSink* xsink) {
     ImageCallLocker al(lock, monitor);
-    if (checkNewSize(static_cast<double>(width), static_cast<double>(height), xsink)) {
+    NewImages images(GetImageFromMagickWand(wand));
+    if (images.columns == static_cast<double>(width) && images.rows == static_cast<double>(height)) {
+        // nothing is done
+    } else if (width > 2 && height > 2) {
+        // as in LiquidRescaleImage()
+        images.addWork(MaxPixelChannels * sizeof(float));
+        images.add(static_cast<double>(width), static_cast<double>(height));
+    } else {
+        images.addResized(static_cast<double>(width), static_cast<double>(height));
+    }
+    if (images.check(xsink)) {
         return;
     }
     checkOpResult(MagickLiquidRescaleImage(wand, static_cast<size_t>(width), static_cast<size_t>(height),
@@ -1139,9 +1175,17 @@ void QoreMagickImage::splice(int64 width, int64 height, int64 x, int64 y, Except
 void QoreMagickImage::rotate(double degrees, const char* background, ExceptionSink* xsink) {
     ImageCallLocker al(lock, monitor);
     PixelWandHelper pw(background);
-    double w = MagickGetImageWidth(wand), h = MagickGetImageHeight(wand);
-    double sine = fabs(sin(degrees * M_PI / 180)), cosine = fabs(cos(degrees * M_PI / 180));
-    if (checkNewSize(w * cosine + h * sine, w * sine + h * cosine, xsink)) {
+    NewImages images(GetImageFromMagickWand(wand), pw.get());
+    double w = images.columns, h = images.rows;
+    if (fmod(degrees, 90) == 0) {
+        images.addOld(w, h);
+    } else {
+        double sine = fabs(sin(degrees * M_PI / 180)), cosine = fabs(cos(degrees * M_PI / 180));
+        images.addConverted();
+        // the result has at least one more column and row for the edges
+        images.add(w * cosine + h * sine + 1, w * sine + h * cosine + 1);
+    }
+    if (images.check(xsink)) {
         return;
     }
     checkOpResult(MagickRotateImage(wand, pw, degrees), "error rotating image", xsink);
@@ -1170,9 +1214,16 @@ void QoreMagickImage::transverse(ExceptionSink* xsink) {
 void QoreMagickImage::shear(double x, double y, const char* background, ExceptionSink* xsink) {
     ImageCallLocker al(lock, monitor);
     PixelWandHelper pw(background);
-    double w = MagickGetImageWidth(wand), h = MagickGetImageHeight(wand);
-    double wide = w + h * fabs(tan(x * M_PI / 180));
-    if (checkNewSize(wide, h + wide * fabs(tan(y * M_PI / 180)), xsink)) {
+    // as in ShearImage(): the image gets an alpha channel and a border that is cut off after the work
+    NewImages images(GetImageFromMagickWand(wand), pw.get(), true);
+    double shear_x = fabs(tan(fmod(x, 360) * M_PI / 180)), shear_y = fabs(tan(fmod(y, 360) * M_PI / 180));
+    if (shear_x != 0 || shear_y != 0) {
+        double w = images.columns, h = images.rows;
+        double wide = w + floor(shear_x * h + 0.5);
+        images.add(w + 2 * ceil(w + (shear_x * h - w) / 2 - 0.5), h + 2 * ceil(h + (shear_y * wide - h) / 2 - 0.5));
+        images.add(w, h);
+    }
+    if (images.check(xsink)) {
         return;
     }
     checkOpResult(MagickShearImage(wand, pw, x, y), "error shearing image", xsink);
@@ -1309,6 +1360,11 @@ void QoreMagickImage::enhance(ExceptionSink* xsink) {
 
 void QoreMagickImage::whiteBalance(ExceptionSink* xsink) {
     ImageCallLocker al(lock, monitor);
+    NewImages images(GetImageFromMagickWand(wand), true);
+    images.addConverted();
+    if (images.check(xsink)) {
+        return;
+    }
     checkOpResult(MagickWhiteBalanceImage(wand), "error white balancing image", xsink);
 }
 
@@ -1316,6 +1372,12 @@ void QoreMagickImage::transformColorspace(const char* cs, ExceptionSink* xsink) 
     ImageCallLocker al(lock, monitor);
     ColorspaceType cst = stringToColorspaceType(cs, xsink);
     if (*xsink) {
+        return;
+    }
+    NewImages images(GetImageFromMagickWand(wand));
+    images.setColorChannels(cst == CMYKColorspace ? 4 : cst == GRAYColorspace || cst == LinearGRAYColorspace ? 1 : 3);
+    images.addConverted();
+    if (images.check(xsink)) {
         return;
     }
     checkOpResult(MagickTransformImageColorspace(wand, cst), "error transforming colorspace", xsink);
@@ -1345,11 +1407,22 @@ void QoreMagickImage::oilPaint(double radius, double sigma, ExceptionSink* xsink
 
 void QoreMagickImage::sketch(double radius, double sigma, double angle, ExceptionSink* xsink) {
     ImageCallLocker al(lock, monitor);
+    // as in SketchImage(): two images of twice the width and height
+    NewImages images(GetImageFromMagickWand(wand));
+    images.add(4 * images.columns, 2 * images.rows);
+    if (images.check(xsink)) {
+        return;
+    }
     checkOpResult(MagickSketchImage(wand, radius, sigma, angle), "error applying sketch effect", xsink);
 }
 
 void QoreMagickImage::solarize(double threshold, ExceptionSink* xsink) {
     ImageCallLocker al(lock, monitor);
+    NewImages images(GetImageFromMagickWand(wand), true);
+    images.addConverted();
+    if (images.check(xsink)) {
+        return;
+    }
     checkOpResult(MagickSolarizeImage(wand, threshold), "error solarizing image", xsink);
 }
 
@@ -1361,12 +1434,24 @@ void QoreMagickImage::sepiaTone(double threshold, ExceptionSink* xsink) {
 void QoreMagickImage::vignette(double radius, double sigma, int64 x, int64 y,
                                ExceptionSink* xsink) {
     ImageCallLocker al(lock, monitor);
+    NewImages images(GetImageFromMagickWand(wand), false, true);
+    images.addConverted();
+    if (images.check(xsink)) {
+        return;
+    }
     checkOpResult(MagickVignetteImage(wand, radius, sigma, static_cast<ssize_t>(x),
                             static_cast<ssize_t>(y)), "error applying vignette", xsink);
 }
 
 void QoreMagickImage::shadow(double alpha, double sigma, int64 x, int64 y, ExceptionSink* xsink) {
     ImageCallLocker al(lock, monitor);
+    // as in ShadowImage(): three images with a border and an alpha channel
+    NewImages images(GetImageFromMagickWand(wand), true, true);
+    double border = sigma > 0 ? 2 * floor(2 * sigma + 0.5) : 0;
+    images.add(3 * (images.columns + border), images.rows + border);
+    if (images.check(xsink)) {
+        return;
+    }
     checkOpResult(MagickShadowImage(wand, alpha, sigma, static_cast<ssize_t>(x),
                           static_cast<ssize_t>(y)), "error applying shadow", xsink);
 }
@@ -1401,6 +1486,12 @@ void QoreMagickImage::despeckle(ExceptionSink* xsink) {
 
 void QoreMagickImage::posterize(int64 levels, bool dither, ExceptionSink* xsink) {
     ImageCallLocker al(lock, monitor);
+    NewImages images(GetImageFromMagickWand(wand));
+    images.setPalette(GetImageFromMagickWand(wand));
+    images.addConverted();
+    if (images.check(xsink)) {
+        return;
+    }
     checkOpResult(MagickPosterizeImage(wand, static_cast<size_t>(levels),
                              dither ? RiemersmaDitherMethod : NoDitherMethod), "error posterizing image", xsink);
 }
@@ -1437,6 +1528,13 @@ void QoreMagickImage::reduceNoise(double radius, ExceptionSink* xsink) {
 
 void QoreMagickImage::waveletDenoise(double threshold, double softness, ExceptionSink* xsink) {
     ImageCallLocker al(lock, monitor);
+    // as in WaveletDenoiseImage()
+    NewImages images(GetImageFromMagickWand(wand));
+    images.add(images.columns, images.rows);
+    images.addWork(4 * sizeof(float));
+    if (images.check(xsink)) {
+        return;
+    }
     checkOpResult(MagickWaveletDenoiseImage(wand, threshold, softness), "error wavelet denoising", xsink);
 }
 
@@ -1501,6 +1599,12 @@ void QoreMagickImage::annotate(const char* text, double x, double y, double angl
         PixelWandHelper pw(stroke_color);
         DrawSetStrokeColor(dw, pw);
     }
+    // text gives a gray image colors, and an image without an alpha channel one
+    NewImages images(GetImageFromMagickWand(wand), true, true);
+    images.addConverted();
+    if (images.check(xsink)) {
+        return;
+    }
     checkOpResult(MagickAnnotateImage(wand, dw, x, y, angle, text), "error annotating image", xsink);
     DestroyDrawingWand(dw);
 }
@@ -1528,14 +1632,22 @@ void QoreMagickImage::draw(DrawingWand* dw, ExceptionSink* xsink) {
         }
     }
     ImageCallLocker al(lock, monitor);
+    // drawing gives an image without an alpha channel one
+    NewImages images(GetImageFromMagickWand(wand), false, true);
+    images.addConverted();
+    if (images.check(xsink)) {
+        return;
+    }
     checkOpResult(MagickDrawImage(wand, dw), "error drawing on image", xsink);
 }
 
 void QoreMagickImage::border(const char* color, int64 width, int64 height, ExceptionSink* xsink) {
     ImageCallLocker al(lock, monitor);
     PixelWandHelper pw(color);
-    if (checkNewSize(MagickGetImageWidth(wand) + 2.0 * static_cast<double>(width),
-        MagickGetImageHeight(wand) + 2.0 * static_cast<double>(height), xsink)) {
+    NewImages images(GetImageFromMagickWand(wand), pw.get());
+    images.add(images.columns + 2.0 * static_cast<double>(width), images.rows + 2.0 * static_cast<double>(height));
+    images.addOld(images.columns + 2.0 * static_cast<double>(width), images.rows + 2.0 * static_cast<double>(height));
+    if (images.check(xsink)) {
         return;
     }
     checkOpResult(MagickBorderImage(wand, pw, static_cast<size_t>(width), static_cast<size_t>(height),
@@ -1546,8 +1658,11 @@ void QoreMagickImage::frame(const char* color, int64 width, int64 height, int64 
                             int64 outer_bevel, ExceptionSink* xsink) {
     ImageCallLocker al(lock, monitor);
     PixelWandHelper pw(color);
-    if (checkNewSize(MagickGetImageWidth(wand) + 2.0 * static_cast<double>(width),
-        MagickGetImageHeight(wand) + 2.0 * static_cast<double>(height), xsink)) {
+    // the color of a frame does not give a gray image colors, but its alpha value gives it an alpha channel
+    NewImages images(GetImageFromMagickWand(wand), false, hasAlpha(pw.get()));
+    images.add(images.columns + 2.0 * static_cast<double>(width), images.rows + 2.0 * static_cast<double>(height));
+    images.addOld(images.columns + 2.0 * static_cast<double>(width), images.rows + 2.0 * static_cast<double>(height));
+    if (images.check(xsink)) {
         return;
     }
     checkOpResult(MagickFrameImage(wand, pw, static_cast<size_t>(width), static_cast<size_t>(height),

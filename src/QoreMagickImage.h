@@ -239,7 +239,7 @@ private:
     */
     DLLLOCAL int addExtraMemory(size_t bytes, ExceptionSink* xsink);
 
-    //! Checks if an image of the given size with the channels of the current one fits into the memory limit of a sandbox
+    //! Checks if an image of the given size with the channels of the current one fits into a sandbox's memory limit
     /** The lock must be held; the memory is not allocated, as ImageMagick does this for the pixels when it needs them
 
         @return 0 if it fits, -1 if an exception was raised

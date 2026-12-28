@@ -71,9 +71,11 @@ ImageCall::~ImageCall() {
 
 // q_sb_malloc() ends the process if the system has no memory, so this is tried before
 static bool can_allocate(size_t size) {
-    void* p = malloc(size);
+    // volatile: a compiler can remove an allocation that nothing uses
+    void* volatile p = malloc(size);
+    bool rv = p != nullptr;
     free(p);
-    return p;
+    return rv;
 }
 
 static void* acquire(const size_t size, const size_t alignment) {
@@ -120,21 +122,81 @@ bool hasMemoryLimit() {
     return smh && smh->getMemoryLimit() > 0;
 }
 
-int checkImageMemory(double pixels, size_t channels, ExceptionSink* xsink) {
+int checkImageMemory(double bytes, ExceptionSink* xsink) {
     QoreSandboxManagerHelper smh(QoreSandboxManagerHelper::All);
     int64 limit = smh ? smh->getMemoryLimit() : 0;
-    double bytes = pixels * static_cast<double>(std::max(channels, size_t(1)) * sizeof(Quantum));
     if (limit <= 0 || bytes < 1) {
         return 0;
     }
-    if (bytes > static_cast<double>(limit) || !can_allocate(static_cast<size_t>(bytes))) {
-        xsink->raiseException("SANDBOX-MEMORY-LIMIT", "the pixels of the image need %.0f bytes, which is more than the "
-            "sandbox memory limit of " QLLD " bytes allows", bytes, limit);
-        return -1;
+    // also refuses a size that is not a number
+    if (bytes <= static_cast<double>(limit) && can_allocate(static_cast<size_t>(bytes))) {
+        ExceptionSink full;
+        void* p = q_sb_malloc(static_cast<size_t>(bytes), &full);
+        q_sb_free(p);
+        if (p) {
+            return 0;
+        }
+        full.clear();
     }
-    void* p = q_sb_malloc(static_cast<size_t>(bytes), xsink);
-    q_sb_free(p);
-    return p ? 0 : -1;
+    xsink->raiseException("SANDBOX-MEMORY-LIMIT", "the pixels of the image need %.0f bytes, which is more than the "
+        "sandbox memory limit of " QLLD " bytes allows (" QLLD " bytes are in use)", bytes, limit,
+        smh->getMemoryUsage());
+    return -1;
+}
+
+static bool isGray(const Image* image) {
+    return image->colorspace == GRAYColorspace || image->colorspace == LinearGRAYColorspace;
+}
+
+NewImages::NewImages(const Image* image, bool color, bool alpha) {
+    init(image, color, alpha);
+}
+
+NewImages::NewImages(const Image* image, const PixelWand* background, bool alpha) {
+    PixelInfo c;
+    GetPixelInfo(nullptr, &c);
+    PixelGetMagickColor(background, &c);
+    // a new image has the colorspace of its background
+    init(image, image ? c.red != c.green || c.green != c.blue : c.colorspace != GRAYColorspace,
+        alpha || c.alpha_trait != UndefinedPixelTrait);
+    if (!image && c.colorspace == CMYKColorspace) {
+        setColorChannels(4);
+    }
+}
+
+void NewImages::init(const Image* image, bool color, bool new_alpha) {
+    alpha = new_alpha;
+    if (!image) {
+        old_channels = channels = (color ? 3 : 1) + (alpha ? 1 : 0);
+        return;
+    }
+    columns = static_cast<double>(image->columns);
+    rows = static_cast<double>(image->rows);
+    old_channels = channels = std::max(GetPixelChannels(image), size_t(1));
+    if (color && isGray(image)) {
+        channels += 2;
+    }
+    if (image->alpha_trait != UndefinedPixelTrait) {
+        alpha = true;
+    } else if (alpha) {
+        ++channels;
+    }
+}
+
+void NewImages::addResized(double width, double height) {
+    if (width != columns || height != rows) {
+        // the size is changed in one direction after the other
+        if (width / columns > height / rows) {
+            add(width, rows);
+        } else {
+            add(columns, height);
+        }
+    }
+    add(width, height);
+}
+
+double getPaletteSize(const Image* image) {
+    return image->storage_class == PseudoClass ? static_cast<double>(image->colors) * sizeof(PixelInfo) : 0;
 }
 
 size_t getExtraMemory(const Image* image) {
@@ -144,7 +206,7 @@ size_t getExtraMemory(const Image* image) {
     }
     ExceptionInfoHolder ex;
     for (image = GetFirstImageInList(image); image; image = GetNextImageInList(image)) {
-        rv += ImageSize;
+        rv += ImageSize + static_cast<size_t>(getPaletteSize(image));
         ResetImageProfileIterator(image);
         while (const char* name = GetNextImageProfile(image)) {
             const StringInfo* profile = GetImageProfile(image, name);

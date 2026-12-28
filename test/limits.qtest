@@ -65,6 +65,9 @@ class ImageLimitsTest inherits QUnit::Test {
         addTestCase("a system without memory", \noMemoryTest());
         addTestCase("methods that make images larger", \sandboxSizeTest());
         addTestCase("all methods in a sandbox", \sandboxMethodsTest());
+        addTestCase("the work of an operation in a sandbox", \sandboxWorkTest());
+        addTestCase("palettes in a sandbox", \sandboxPaletteTest());
+        addTestCase("a pipe", \pipeTest());
         addTestCase("profiles, properties and many images in a sandbox", \sandboxExtraTest());
         addTestCase("reading in a sandbox", \sandboxReadTest());
         set_return_value(main());
@@ -1273,9 +1276,10 @@ class ImageLimitsTest inherits QUnit::Test {
             "splice": {"size": 20200.0 * 20200, "code": sub (MagickImage i) { i.splice(20000, 20000, 0, 0); }},
             "border": {"size": 20200.0 * 20200, "code": sub (MagickImage i) { i.border("red", 10000, 10000); }},
             "frame": {"size": 20200.0 * 20200, "code": sub (MagickImage i) { i.frame("red", 10000, 10000, 1, 1); }},
-            "shear x": {"size": 200 * (1 + tan(89 * M_PI / 180)) * 200,
+            # with an alpha channel, and with the border that the operation needs
+            "shear x": {"size": (400.0 * 11858 + 200 * 200) * 4 / 3,
                 "code": sub (MagickImage i) { i.shear(89.0, 0.0, "red"); }},
-            "shear y": {"size": 200.0 * 200 * (1 + tan(89 * M_PI / 180)),
+            "shear y": {"size": (400.0 * 11858 + 200 * 200) * 4 / 3,
                 "code": sub (MagickImage i) { i.shear(0.0, 89.0, "red"); }},
             "wave": {"size": 200.0 * 30200, "code": sub (MagickImage i) { i.wave(15000.0, 100.0); }},
             "wave up": {"size": 200.0 * 30200, "code": sub (MagickImage i) { i.wave(-15000.0, 100.0); }},
@@ -1325,6 +1329,202 @@ class ImageLimitsTest inherits QUnit::Test {
             MagickImage img(2000, 10, "red");
             img.rotate(180.0, "red");
         }));
+    }
+
+    #! the images of a file can share a palette, but each image has its own
+    sandboxPaletteTest() {
+        binary frame = <2c00000000010001000008040001040400>;
+        binary gif = binary("GIF89a") + <01000100f70000>;
+        for (int i = 0; i < 256; ++i) {
+            gif += <00> + binary(chr(i & 127)) + <ff>;
+        }
+        for (int i = 0; i < 300; ++i) {
+            gif += frame;
+        }
+        gif += <3b>;
+        SandboxManager sm();
+        int size;
+        assertEq("ok", limited(64 * MiB, sub () {
+            MagickImage i(gif);
+            assertEq(300, i.numberImages());
+            size = sm.getMemoryUsage();
+        }, sm));
+        # 16 KiB for an image, and at least 64 bytes for a color
+        assertGt(300 * (16384 + 256 * 64), size);
+        # it is refused before the images are made
+        assertEq(Sandbox, limited(5 * MiB, sub () { MagickImage i(gif); }));
+        assertGt(300 * 256 * 64, (error =~ x/pixels of the image need ([0-9]+) bytes/)[0].toInt(), error);
+    }
+
+    #! a pipe can only be read once; a sandbox refuses it without waiting for it
+    pipeTest() {
+        string path = dir + "/pipe";
+        if (system("mkfifo " + path + " 2> /dev/null")) {
+            testSkip("this needs named pipes");
+        }
+        hash<string, string> files = {
+            "pipe.pgm": "P5\n3 2\n255\nabcdef",
+            "plain.q": "%modern\n%requires imagemagick\nMagickImage i(ARGV[0]); print(i.width());\n",
+            "sandbox.q": "%modern\n%requires imagemagick\n"
+                "SandboxManager sm(); sm.setMemoryLimit(64 << 20); sm.setFilesystemDefaultPolicy(True);\n"
+                "Program p(PO_NEW_STYLE); p.setSandboxManager(sm);\n"
+                "SandboxManager::callGoverned(auto sub () {\n"
+                "    try { MagickImage i(ARGV[0]); } catch (hash<ExceptionInfo> ex) { print(ex.desc); }\n}, p);\n",
+        };
+        foreach hash<auto> i in (files.pairIterator()) {
+            File f();
+            f.open2(dir + "/" + i.key, O_CREAT | O_TRUNC | O_WRONLY);
+            f.write(i.value);
+            f.close();
+        }
+        string command = "timeout 60 qore --exec-mode=ast %s/%s.q " + path + " 2>&1";
+        assertEq("3", backquote(sprintf("timeout 60 sh -c 'cat %s/pipe.pgm > %s' & " + command + "; wait",
+            dir, path, dir, "plain")));
+        # nothing writes to it here
+        string rv = backquote(sprintf(command, dir, "sandbox"));
+        assertEq(True, rv =~ /not a regular file/, rv);
+    }
+
+    #! what an operation needs beside its result, and channels that the image does not have
+    sandboxWorkTest() {
+        # for one channel
+        int quantum = getPixelSize() / 3;
+        hash<string, string> colors = {"gray": "gray50", "rgb": "red", "rgba": "#ff000080"};
+        hash<string, int> channels = {"gray": 1, "rgb": 3, "rgba": 4};
+        # an image with 600 x 600 pixels has 0.36 million; the size is that of all pixels of all channels in millions
+        hash<string, hash<auto>> calls = {
+            # the size is changed in one direction first
+            "resize wide": {"gray": 0.84, "rgb": 2.52, "rgba": 3.36,
+                "code": sub (MagickImage i) { i.resize(1200, 100); }},
+            "resize high": {"gray": 0.84, "rgb": 2.52, "rgba": 3.36,
+                "code": sub (MagickImage i) { i.resize(100, 1200); }},
+            "resample": {"gray": 2.16, "rgb": 6.48, "rgba": 8.64,
+                "code": sub (MagickImage i) { i.resample(144.0, 144.0); }},
+            "thumbnail": {"gray": 1.35, "rgb": 4.05, "rgba": 5.4,
+                "code": sub (MagickImage i) { i.thumbnail(900, 900); }},
+            "thumbnail high": {"gray": 0.7, "rgb": 2.1, "rgba": 2.8,
+                "code": sub (MagickImage i) { i.thumbnail(100, 1000); }},
+            # an alpha channel of the background, and colors in a gray image
+            "rotate": {"gray": 2.16 + 1.08, "rgb": 2.16, "rgba": 2.88,
+                "code": sub (MagickImage i) { i.rotate(45.0, "blue"); }},
+            "rotate alpha": {"gray": 1.44 + 0.72, "rgb": 2.88 + 1.44, "rgba": 2.88,
+                "code": sub (MagickImage i) { i.rotate(45.0, "none"); }},
+            "shear": {"gray": 9.9, "rgb": 9.9, "rgba": 9.9,
+                "code": sub (MagickImage i) { i.shear(20.0, 20.0, "blue"); }},
+            "shear alpha": {"gray": 4.95, "rgb": 9.9, "rgba": 9.9,
+                "code": sub (MagickImage i) { i.shear(-20.0, 20.0, "none"); }},
+            "border": {"gray": 1.92 + 0.64, "rgb": 1.92, "rgba": 2.56,
+                "code": sub (MagickImage i) { i.border("blue", 100, 100); }},
+            "border alpha": {"gray": 1.28 + 0.64, "rgb": 2.56 + 1.92, "rgba": 2.56,
+                "code": sub (MagickImage i) { i.border("none", 100, 100); }},
+            "frame alpha": {"gray": 1.28 + 0.64, "rgb": 2.56 + 1.92, "rgba": 2.56,
+                "code": sub (MagickImage i) { i.frame("none", 100, 100, 5, 5); }},
+            "shadow": {"gray": 7.68, "rgb": 7.68, "rgba": 7.68,
+                "code": sub (MagickImage i) { i.shadow(50.0, 50.0, 5, 5); }},
+            "sketch": {"gray": 2.88, "rgb": 8.64, "rgba": 11.52,
+                "code": sub (MagickImage i) { i.sketch(0.0, 2.0, 10.0); }},
+            # the size stays, but the image gets more channels
+            "vignette": {"gray": 0.72, "rgb": 1.44, "code": sub (MagickImage i) { i.vignette(0.0, 5.0, 5, 5); }},
+            "posterize": {"gray": 0.72, "rgb": 1.44, "rgba": 1.8, "code": sub (MagickImage i) { i.posterize(4); }},
+            "whiteBalance": {"gray": 1.08, "code": sub (MagickImage i) { i.whiteBalance(); }},
+            "solarize": {"gray": 1.08, "code": sub (MagickImage i) { i.solarize(50.0); }},
+            "CMYK": {"gray": 1.44, "rgb": 1.44, "rgba": 1.8,
+                "code": sub (MagickImage i) { i.transformColorspace("CMYK"); }},
+            "Lab": {"gray": 1.08, "code": sub (MagickImage i) { i.transformColorspace("Lab"); }},
+            "draw": {"gray": 0.72, "rgb": 1.44, "code": sub (MagickImage i) {
+                MagickDrawing d();
+                d.setFillColor("red");
+                d.rectangle(10.0, 10.0, 50.0, 50.0);
+                i.draw(d);
+            }},
+            "annotate": {"gray": 1.44, "rgb": 1.44, "code": sub (MagickImage i) { i.annotate("x", 50.0, 50.0); }},
+        };
+        foreach hash<auto> i in (calls.pairIterator()) {
+            foreach hash<auto> color in (colors.pairIterator()) {
+                if (!i.value{color.key}) {
+                    continue;
+                }
+                string label = i.key + " " + color.key;
+                float size = i.value{color.key} * 1000000 * quantum;
+                int image = channels{color.key} * 360000 * quantum;
+                code c = i.value.code;
+                # the image and 97% of what is needed
+                assertRefused((image + size * 0.97).toInt(), size, sub () {
+                    MagickImage img(600, 600, color.value);
+                    c(img);
+                }, label);
+                # with enough memory, the result is the same as without a limit: a system can have no font for text
+                code run = sub () {
+                    MagickImage img(600, 600, color.value);
+                    c(img);
+                };
+                string expected = "ok";
+                try {
+                    run();
+                } catch (hash<ExceptionInfo> ex) {
+                    expected = ex.err;
+                    assertEq("annotate", i.key, ex.desc);
+                }
+                assertEq(expected, limited((4 * image + 4 * size).toInt() + 8 * MiB, run), label);
+            }
+        }
+        # memory of the operation itself, which is not an image: 16 bytes for each pixel
+        assertRefused(600 * 600 * (3 * quantum + 18), 600.0 * 600 * (3 * quantum + 16), sub () {
+            MagickImage img(600, 600, "red");
+            img.waveletDenoise(1000.0, 0.1);
+        }, "waveletDenoise");
+        assertRefused(600 * 600 * 100, 600.0 * 600 * 256 + 500 * 500 * 3 * quantum, sub () {
+            MagickImage img(600, 600, "red");
+            img.liquidRescale(500, 500);
+        }, "liquidRescale");
+        # a new image has the channels that its background needs
+        foreach hash<auto> i in ({"red": 3, "none": 4, "#80808080": 4, "gray50": 1, "#808080": 3,
+            "cmyk(10%,20%,30%,40%)": 4}.pairIterator()) {
+            int size = 600 * 600 * i.value * quantum;
+            assertRefused(size - 1000, size.toFloat(), sub () { MagickImage img(600, 600, i.key); }, i.key);
+            assertEq("ok", limited(size + 100000, sub () { MagickImage img(600, 600, i.key); }), i.key);
+        }
+        # an image that is made much smaller needs little more: no more than its result is asked for
+        assertRefused(600 * 600 * 3 * quantum + 60000, 200.0 * 299 * 3 * quantum, sub () {
+            MagickImage img(600, 600, "red");
+            img.thumbnail(200, 299);
+        }, "thumbnail small");
+        # a rotation by 90 degrees needs no alpha channel, whatever the background is
+        assertEq("ok", limited(600 * 600 * 6 * quantum + 200000, sub () {
+            MagickImage img(600, 600, "red");
+            img.rotate(90.0, "none");
+            img.rotate(-270.0, "none");
+        }));
+        assertRefused(600 * 600 * 4 * quantum, 600.0 * 600 * 3 * quantum, sub () {
+            MagickImage img(600, 600, "red");
+            img.rotate(180.0, "none");
+        }, "rotate 180");
+        # a border is never negative
+        assertRefused(600 * 600 * 8 * quantum, 600.0 * 600 * 12 * quantum, sub () {
+            MagickImage img(600, 600, "red");
+            img.shadow(50.0, -50.0, 0, 0);
+        }, "shadow");
+        # a width of 2 is no work for liquidRescale() but for resize()
+        assertRefused(600 * 600 * 3 * quantum + 60000, (600.0 * 500 + 2 * 500) * 3 * quantum, sub () {
+            MagickImage img(600, 600, "red");
+            img.liquidRescale(2, 500);
+        }, "liquidRescale 2");
+        # nothing is refused for a change that does nothing
+        assertEq("ok", limited(600 * 600 * 3 * quantum + 200000, sub () {
+            MagickImage img(600, 600, "red");
+            img.shear(0.0, 0.0, "none");
+        }));
+        # a system can have no library for liquidRescale()
+        assertNeq(Sandbox, limited(600 * 600 * 3 * quantum + 200000, sub () {
+            MagickImage img(600, 600, "red");
+            img.liquidRescale(600, 600);
+        }));
+        # a size that is not a number
+        assertEq(Sandbox, limited(4 * MiB, sub () {
+            MagickImage img(10, 10, "red");
+            img.wave(@nan@, 10.0);
+        }));
+        assertEq(True, error =~ /pixels of the image need -?nan bytes/, error);
     }
 
     #! every method that makes a new image of the old one is counted, whatever threads ImageMagick uses for it
