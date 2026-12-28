@@ -421,6 +421,7 @@ list<string> sub fonts(string font, binary data) {
     return rv;
 }";
         list<string> registered = MagickImage::queryFonts();
+        Program unrestricted = getProgram("unrestricted", mode, FontSource);
         foreach string kind in ("nofs", "sandbox") {
             Program p = getProgram(kind, mode, FontSource);
             list<string> fonts = ("no-font-has-this-name",);
@@ -430,9 +431,17 @@ list<string> sub fonts(string font, binary data) {
             foreach string name in (fonts) {
                 string label = sprintf("%s %s %s", kind, name, mode);
                 list<string> without = p.callFunction("fonts", name, image_data);
-                # the font is used, or the default font for a name that is not registered
-                assertRegex("^[0-9a-f]{64}$", without[0], label);
-                assertRegex("^[0-9a-f]{64}$", without[1], label);
+                # the font is used, or the default font for a name that is not registered, as in unrestricted code; if
+                # the system does not have the default font, the error does not name the font, as no file is looked up
+                list<string> unrestricted_result = unrestricted.callFunction("fonts", name, image_data);
+                foreach int i in (0, 1) {
+                    if (unrestricted_result[i] =~ /^[0-9a-f]{64}$/) {
+                        assertEq(unrestricted_result[i], without[i], label);
+                    } else {
+                        assertRegex("^([0-9a-f]{64}$|IMAGEMAGICK-ERROR: .*unable to read font `')", without[i], label);
+                        assertNRegex(name, without[i], label);
+                    }
+                }
                 {
                     File f();
                     f.open2(name, O_CREAT | O_WRONLY | O_TRUNC);
@@ -449,7 +458,7 @@ list<string> sub fonts(string font, binary data) {
         f.write(<00>);
         f.close();
         on_exit unlink("file-as-font");
-        list<string> l = getProgram("unrestricted", mode, FontSource).callFunction("fonts", "file-as-font", image_data);
+        list<string> l = unrestricted.callFunction("fonts", "file-as-font", image_data);
         assertRegex("^IMAGEMAGICK-ERROR", l[0], mode);
         assertEq(("1", "checked"), l[2..3], mode);
     }
