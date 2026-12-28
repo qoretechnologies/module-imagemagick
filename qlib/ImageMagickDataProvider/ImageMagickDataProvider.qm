@@ -2179,8 +2179,9 @@ module ImageMagickDataProvider {
     fields are:
     - \c input_path, \c location, \c output_path and \c output_location of the actions that have them
     - \c image/composite: \c overlay_path and \c overlay_location
-    - \c font, if it names a file: a font that starts with \c "@" or \c "~", contains a path separator, or names an
-      existing file (ImageMagick reads such a file before it looks the name up among the registered fonts); the
+    - \c font, if it names a file: a font that starts with \c "@" or \c "~", or contains a path separator; any other
+      font is only looked up among the registered fonts for such code (see
+      @ref Qore::ImageMagick::MagickDrawing::setFont() "MagickDrawing::setFont()"); the
       \c annotate() method of @ref Qore::ImageMagick::MagickImage "MagickImage" and the \c setFont() method of
       @ref Qore::ImageMagick::MagickDrawing "MagickDrawing" refuse such a font for a restricted caller too, and a font
       or font family with a quote, a backslash or a control character for all callers
@@ -2199,6 +2200,16 @@ module ImageMagickDataProvider {
     restricted from the file system or the network.
     Requests that give their images as data and return the result as data work for restricted callers.
 
+    @section imagemagickdataprovider_formats Formats of Images in Requests
+
+    An image of a request is an untrusted one, whoever makes the request: the actions read PNG, JPEG, GIF, WebP, TIFF,
+    BMP, ICO, HEIC, AVIF, PNM and TGA images.  What is in the data counts, not a name or a type that is given.  Other
+    formats, such as SVG, PDF and PostScript, whose data can name other files or is decoded by other programs, are
+    refused with \c IMAGEMAGICK-FORMAT-ERROR (\c PERMISSION-DENIED for restricted code); convert such an image to one
+    of the formats above first.  The same holds for output formats that ImageMagick writes with other programs, for
+    fonts that other programs render and for an \c output_path with ImageMagick syntax; see
+    @ref imagemagickuntrusted.
+
     @subpage imagemagickdataproviderreleasenotes
 */
 
@@ -2210,6 +2221,13 @@ module ImageMagickDataProvider {
       before they are used if the calling code is restricted from the file system, also when the host created the
       provider and gave it to that code (see @ref imagemagickdataprovider_caller_paths,
       <a href="https://github.com/qoretechnologies/module-imagemagick/issues/8">issue 8</a>)
+    - the actions read images in the formats PNG, JPEG, GIF, WebP, TIFF, BMP, ICO, HEIC, AVIF, PNM and TGA for all
+      code; they no longer read SVG, PDF, PostScript, EPS, PSD, EXR and the other formats of ImageMagick.  Convert SVG
+      data with the \c svg/to-png action of the \c CairoDataProvider module and pages of PDF data with the
+      \c PdfDataProvider module first (see @ref imagemagickdataprovider_formats)
+    - the actions write images only in the formats that they offer and some similar ones, also if the format comes from
+      the ending of \c output_path; they no longer offer the output formats APNG and SVG, which ImageMagick writes
+      with other programs, and XCF, DNG, DJVU and the raw formats of cameras, which it cannot write
 */
 
 public namespace ImageMagickDataProvider {

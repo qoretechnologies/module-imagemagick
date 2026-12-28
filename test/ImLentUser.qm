@@ -52,6 +52,11 @@ public class ImageUser {
         self.img = img;
     }
 
+    #! sets the time limit for the process
+    setTimeLimit(int ms) {
+        MagickImage::setTimeLimit(ms);
+    }
+
     #! annotates the image with the given font
     annotate(string font) {
         img.annotate("x", 1.0, 5.0, 0.0, font);

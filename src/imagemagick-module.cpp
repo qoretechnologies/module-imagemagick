@@ -27,6 +27,7 @@
 #include "imagemagick-module.h"
 #include "QC_MagickImage.h"
 #include "QC_MagickDrawing.h"
+#include "ImageMagickHelper.h"
 
 static void imagemagick_module_init(QoreModuleInitContext& ctx, ExceptionSink& xsink);
 static void imagemagick_module_ns_init(QoreNamespace* rns, QoreNamespace* qns, ExceptionSink& xsink);
@@ -58,15 +59,18 @@ extern "C" DLLEXPORT void imagemagick_qore_module_desc(QoreModuleInfo& mod_info)
 const TypedHashDecl* hashdeclImageInfo = nullptr;
 const TypedHashDecl* hashdeclImageResolutionInfo = nullptr;
 const TypedHashDecl* hashdeclPointInfo = nullptr;
+const TypedHashDecl* hashdeclImageLimits = nullptr;
 
 static void imagemagick_module_init(QoreModuleInitContext& ctx, ExceptionSink& xsink) {
     // Initialize MagickWand library
     MagickWandGenesis();
+    setResourceLimits();
 
     // Initialize hashdecls (order matters: referenced hashdecls must be initialized first)
     hashdeclImageResolutionInfo = init_hashdecl_ImageResolutionInfo(ImageMagickNs);
     hashdeclPointInfo = init_hashdecl_PointInfo(ImageMagickNs);
     hashdeclImageInfo = init_hashdecl_ImageInfo(ImageMagickNs);
+    hashdeclImageLimits = init_hashdecl_ImageLimits(ImageMagickNs);
 
     // Initialize classes - MagickDrawing must be initialized before MagickImage
     // because MagickImage references it as a parameter type

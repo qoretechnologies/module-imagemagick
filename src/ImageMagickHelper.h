@@ -29,9 +29,70 @@
 
 #include "imagemagick-module.h"
 
+#include <atomic>
 #include <memory>
 #include <string>
 #include <vector>
+
+//! The time limit for one call that decodes, processes or encodes images in milliseconds
+/** This is the default
+*/
+#define IM_DEFAULT_TIME_LIMIT 120000
+
+//! Sets the module's limits for the whole process; called once when the module is initialized
+/** A limit is only ever lowered: one that is lower already (from the security policy) stays, and so does one that is set
+    in the environment (\c MAGICK_MEMORY_LIMIT etc)
+*/
+DLLLOCAL void setResourceLimits();
+
+//! Returns the time limit for one call in milliseconds
+DLLLOCAL int64 getTimeLimit();
+
+//! Sets the time limit for one call in milliseconds for the whole process; a lower one of the security policy stays
+DLLLOCAL void setTimeLimit(int64 ms);
+
+//! Watches the calls of a wand: it is the progress monitor of the wand and its images
+/** ImageMagick calls the monitor while it works, also in threads of its own; the call is stopped when the calling
+    code is cancelled or the time limit for one call is reached.
+
+    ImageMagick's own time limit counts from the creation of an image, also for calls on it that come later, so it does
+    not fit images that are kept.
+*/
+class ImageMonitor {
+public:
+    //! Starts a call: the time counts from here
+    DLLLOCAL void start();
+
+    //! Sets the monitor for images that are read with the settings
+    DLLLOCAL void attach(ImageInfo* info);
+
+    //! Sets the monitor for the wand and the images in it
+    DLLLOCAL void attach(MagickWand* wand);
+
+    //! Returns false if the call must stop; for steps that ImageMagick doesn't report
+    DLLLOCAL bool proceed();
+
+    //! Raises an exception if the call was stopped
+    /** ImageMagick can report success for a call that was stopped, so this must also be called after a success
+
+        @return true if an exception was raised
+    */
+    DLLLOCAL bool check(ExceptionSink* xsink);
+
+private:
+    //! why the call was stopped
+    enum : int { None = 0, Cancelled = 1, Expired = 2 };
+
+    std::atomic<int> stopped{None};
+    //! the end of the call's time in milliseconds
+    std::atomic<int64> deadline{0};
+    //! the time limit of the call in milliseconds
+    std::atomic<int64> limit{0};
+
+    //! The callback
+    static MagickBooleanType callback(const char* tag, const MagickOffsetType offset, const MagickSizeType size,
+        void* client_data);
+};
 
 //! RAII wrapper for temporary PixelWand objects
 class PixelWandHelper {
@@ -60,6 +121,45 @@ public:
 private:
     PixelWand* pw;
 };
+
+//! Returns the greatest number of images that are read from one file or value
+DLLLOCAL MagickSizeType getImageCountLimit();
+
+//! Raises an exception if there are more images than can be read from one file or value
+/** @return 0 if the images can be read, -1 if \c IMAGEMAGICK-LIMIT-ERROR was raised
+*/
+DLLLOCAL int checkImageCount(MagickSizeType count, ExceptionSink* xsink);
+
+//! The greatest size of the text, the profiles and the other data beside the pixels in one value, in bytes
+#define IM_METADATA_LIMIT (32 * 1024 * 1024)
+
+//! The highest number of comments in PNM data, and of comments and profile segments in JPEG data, in one value
+/** For each of them, ImageMagick goes over all of the text or the profile that it collected before
+*/
+#define IM_METADATA_PARTS 2000
+
+class ImageMonitor;
+
+//! Raises an exception if the data beside the pixels in PNG, MNG, JNG, TIFF, JPEG or PNM data exceeds a limit
+/** ImageMagick's limits don't count it: compressed text in a PNG can be a thousand times as large as the data, and all
+    images in a TIFF can name the same profile.  PNG, MNG and JNG data is found wherever it is in the given data, as
+    other formats can hold it, too.  In TIFF data, what is named only once is not counted, and the number of images is
+    checked, too.  JPEG and PNM data can have many small comments and profile segments, and ImageMagick goes over all of
+    the text or the profile that it collected before for each of them, so their number is limited (\c IM_METADATA_PARTS)
+
+    @param data the data
+    @param len the size of the data
+    @param monitor stops the check; its time must have been started
+    @param xsink exception sink
+
+    @return 0 if the data can be decoded, -1 if \c IMAGEMAGICK-LIMIT-ERROR or the exception of a stopped call was raised
+*/
+DLLLOCAL int checkMetadata(const void* data, size_t len, ImageMonitor& monitor, ExceptionSink* xsink);
+
+//! Raises an exception for an error of ImageMagick; the error is cleared
+/** @return true if an error was found
+*/
+DLLLOCAL bool checkMagickError(ExceptionInfo* ex, const char* context, ExceptionSink* xsink);
 
 //! Check for MagickWand errors and raise Qore exceptions
 /** @param wand the MagickWand to check
@@ -141,24 +241,41 @@ DLLLOCAL int checkCallerPath(const char* path, ExceptionSink* xsink);
 */
 DLLLOCAL int checkFontName(const char* font, const char* what, ExceptionSink* xsink);
 
+//! Why only some formats are used in a call
+enum FormatRule {
+    //! all formats are used
+    FR_NONE,
+    //! the image comes from an untrusted source (MagickImage::loadUntrustedData(), MagickImage::loadUntrustedFile())
+    FR_IMAGE,
+    //! the calling code is restricted from formats (callerRestrictsFormats())
+    FR_CALLER,
+};
+
 //! Refuses a font that names a file if the calling code may not read the file
 /** ImageMagick reads a font that names an existing file as that file, before it looks the name up among the
-    registered fonts, and \c "@" introduces a file: a font that starts with \c "@" or \c "~", contains a path
-    separator or names an existing file is the calling code's input, so it is refused if that code is restricted from
-    the \c FILESYSTEM functional domain, and it is checked with the file-system policy of a sandbox that governs the
-    code; a font with a quote, a backslash or a control character is refused for all callers (checkFontName())
+    registered fonts, and \c "@" introduces a file.  A font that starts with \c "@" or \c "~" or contains a path
+    separator is the calling code's input: it is refused if that code is restricted from the \c FILESYSTEM functional
+    domain, and it is checked with the file-system policy of a sandbox that governs the code.  Any other name is only
+    looked up among the registered fonts if that code may not read a file with this name, and the result does not
+    depend on such a file.  A font with a quote, a backslash or a control character is refused for all callers
+    (checkFontName()).
+
+    @param font the font; changed to the font to use: a registered font's file, or an empty string for the default font
+    @param xsink exceptions are raised here
 
     @return 0 if the font can be used, -1 if an exception was raised
 */
-DLLLOCAL int checkFontAccess(const char* font, ExceptionSink* xsink);
+DLLLOCAL int checkFontAccess(const char*& font, ExceptionSink* xsink);
 
 //! Refuses, for restricted calling code, a file name whose ImageMagick syntax selects a format or opens another file
-/** Called for code that a sandbox governs or that is restricted from formats (callerRestrictsFormats()): a coder
-    prefix (\c "png:file"), a list file (\c "@file") and a scene or size suffix (\c "file[0]")
+/** Called for code that a sandbox governs or that is restricted from formats (callerRestrictsFormats()), and for an
+    image from an untrusted source: a coder prefix (\c "png:file"), a list file (\c "@file"), a scene or size suffix
+    (\c "file[0]"), a \c "%" escape, and the names of standard input and output (\c "-") and of a command (\c "|cmd")
 
-    @return 0 if the name can be used, -1 if \c FILESYSTEM-ACCESS-DENIED was raised
+    @return 0 if the name can be used, -1 if \c FILESYSTEM-ACCESS-DENIED (FR_CALLER) or \c IMAGEMAGICK-FORMAT-ERROR
+    (FR_IMAGE) was raised
 */
-DLLLOCAL int checkMagickFileName(const char* path, ExceptionSink* xsink);
+DLLLOCAL int checkMagickFileName(const char* path, FormatRule rule, ExceptionSink* xsink);
 
 //! the functional domains whose restriction makes the calling code restricted from formats that ImageMagick decodes
 //! with external programs or whose data names other files (module-imagemagick#13)
@@ -173,6 +290,9 @@ DLLLOCAL int checkMagickFileName(const char* path, ExceptionSink* xsink);
     @param sandboxed true if a sandbox governs the calling code
 */
 DLLLOCAL bool callerRestrictsFormats(bool sandboxed);
+
+//! Returns true if ImageMagick knows the format
+DLLLOCAL bool isKnownFormat(const char* format);
 
 //! Returns the format that ImageMagick decodes the given data in
 /** The format is decided as ImageMagick decides it: an explicit format that ImageMagick knows is used as it is;
@@ -189,25 +309,35 @@ DLLLOCAL bool callerRestrictsFormats(bool sandboxed);
 */
 DLLLOCAL std::string getDecodeFormat(const void* data, size_t len, const char* format, const char* path);
 
-//! Refuses, for restricted calling code, a format that ImageMagick decodes with an external program or whose data
-//! names other files
-/** A format is refused if ImageMagick has no decoder of its own for it (it would decode it with a delegate), if a
-    delegate is configured for its coder (such as Ghostscript for PostScript and PDF), if it or its coder is one of the
-    formats decoded by Ghostscript or another external program, or if its data names other files or URLs that
-    ImageMagick reads, or embeds data in a format that ImageMagick detects (such as MVG, MSL, SVG, TEXT or WPG)
+//! Returns true for the formats HEIC, HEIF, AVIF and AVCI
+/** @param magick the format that the data is decoded in, as returned by getDecodeFormat()
+*/
+DLLLOCAL bool isHeifFormat(const char* magick);
+
+//! Refuses, for restricted calling code, a format that is not one of those that are decoded for such code
+/** Only formats whose decoders read no other files, run no other programs and are bounded by the module's limits are
+    decoded for such code: PNG, JPEG, GIF, WebP, TIFF, BMP, icons, HEIC, AVIF, PNM and TGA.  They are refused, too, if
+    ImageMagick has no decoder of its own for them or if a delegate is configured for their coder
 
     @param magick the format, as returned by getDecodeFormat()
 
-    @return 0 if the format can be decoded, -1 if \c PERMISSION-DENIED or \c IMAGEMAGICK-ERROR (no format) was raised
-*/
-DLLLOCAL int checkDecodeFormat(const char* magick, ExceptionSink* xsink);
+    @param rule why the format is checked: FR_CALLER or FR_IMAGE
 
-//! Refuses, for restricted calling code, an output format that ImageMagick encodes with an external program
-/** @param magick the format; an empty format is not checked
-
-    @return 0 if the format can be used, -1 if \c PERMISSION-DENIED was raised
+    @return 0 if the format can be decoded, -1 if \c PERMISSION-DENIED (FR_CALLER), \c IMAGEMAGICK-FORMAT-ERROR
+    (FR_IMAGE) or \c IMAGEMAGICK-ERROR (no format) was raised
 */
-DLLLOCAL int checkEncodeFormat(const char* magick, ExceptionSink* xsink);
+DLLLOCAL int checkDecodeFormat(const char* magick, FormatRule rule, ExceptionSink* xsink);
+
+//! Refuses an output format that is not in the list of those that are written
+/** @param magick the format
+    @param what what has given the format, for the message
+    @param rule why the format is checked: FR_CALLER or FR_IMAGE
+
+    @return 1 if ImageMagick writes this format, 0 if there is no such format or no encoder for it, so that ImageMagick
+    looks for another one, -1 if \c PERMISSION-DENIED (FR_CALLER) or \c IMAGEMAGICK-FORMAT-ERROR
+    (FR_IMAGE) was raised
+*/
+DLLLOCAL int checkEncodeFormat(const char* magick, const char* what, FormatRule rule, ExceptionSink* xsink);
 
 //! Reads a regular file into memory
 /** @return 0 if the file was read, -1 if an exception was raised
@@ -276,10 +406,12 @@ DLLLOCAL bool haveFreetype();
 
     @param font the font, if any
     @param text true if text is rendered (else only the font's name is checked)
+    @param untrusted true if the image that is drawn on comes from an untrusted source
 
-    @return 0 if the font can be used, -1 if \c PERMISSION-DENIED was raised
+    @return 0 if the font can be used, -1 if \c PERMISSION-DENIED (the calling code is restricted) or
+    \c IMAGEMAGICK-FORMAT-ERROR (the image) was raised
 */
-DLLLOCAL int checkFontRenderer(const char* font, bool text, ExceptionSink* xsink);
+DLLLOCAL int checkFontRenderer(const char* font, bool text, bool untrusted, ExceptionSink* xsink);
 
 //! Destroys a MagickWand when it goes out of scope
 typedef std::unique_ptr<MagickWand, MagickWand* (*)(MagickWand*)> MagickWandHolder;

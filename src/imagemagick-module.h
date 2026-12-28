@@ -40,11 +40,13 @@ class QoreMagickDrawing;
 DLLLOCAL TypedHashDecl* init_hashdecl_ImageInfo(QoreNamespace& ns);
 DLLLOCAL TypedHashDecl* init_hashdecl_ImageResolutionInfo(QoreNamespace& ns);
 DLLLOCAL TypedHashDecl* init_hashdecl_PointInfo(QoreNamespace& ns);
+DLLLOCAL TypedHashDecl* init_hashdecl_ImageLimits(QoreNamespace& ns);
 
 // Global hashdecl pointers (initialized in imagemagick-module.cpp)
 extern const TypedHashDecl* hashdeclImageInfo;
 extern const TypedHashDecl* hashdeclImageResolutionInfo;
 extern const TypedHashDecl* hashdeclPointInfo;
+extern const TypedHashDecl* hashdeclImageLimits;
 
 // Namespace
 extern QoreNamespace ImageMagickNs;

@@ -33,16 +33,21 @@
 #include <atomic>
 
 //! QoreMagickImage - private data class for MagickImage Qore class
-/** This class wraps a MagickWand* and is thread-safe via QoreRWLock.
+/** This class wraps a MagickWand* and is thread-safe: an object handles one call at a time.
     Each instance owns its own MagickWand.
 */
 class QoreMagickImage : public AbstractPrivateData {
 public:
     //! Constructor from file path
-    DLLLOCAL QoreMagickImage(const char* path, ExceptionSink* xsink);
+    /** @param untrusted true if the file comes from an untrusted source: the object uses only some formats then,
+        whatever the calling code may use
+    */
+    DLLLOCAL QoreMagickImage(const char* path, ExceptionSink* xsink, bool untrusted = false);
 
     //! Constructor from binary data
-    DLLLOCAL QoreMagickImage(const BinaryNode* data, ExceptionSink* xsink);
+    /** @param untrusted true if the data comes from an untrusted source, as above
+    */
+    DLLLOCAL QoreMagickImage(const BinaryNode* data, ExceptionSink* xsink, bool untrusted = false);
 
     //! Constructor from binary data with explicit format
     DLLLOCAL QoreMagickImage(const BinaryNode* data, const char* format, ExceptionSink* xsink);
@@ -56,12 +61,12 @@ public:
     //! Destructor
     DLLLOCAL virtual ~QoreMagickImage();
 
-    //! Check if the last operation was interrupted and raise PROGRAM-INTERRUPTED if so
-    /** @return true if interrupted (exception raised), false otherwise
+    //! Raises an exception if the last call was stopped (cancelled, or the time limit was reached)
+    /** @return true if an exception was raised
     */
-    DLLLOCAL bool checkInterrupted(ExceptionSink* xsink);
+    DLLLOCAL bool checkStopped(ExceptionSink* xsink);
 
-    //! Check the result of a MagickWand operation, consuming any pending interrupt flag on failure
+    //! Checks the result of a MagickWand operation and whether it was stopped
     DLLLOCAL bool checkOpResult(MagickBooleanType ok, const char* context, ExceptionSink* xsink);
 
     // --- I/O ---
@@ -213,19 +218,27 @@ public:
     DLLLOCAL QoreStringNode* getPixelColor(int64 x, int64 y, ExceptionSink* xsink);
     DLLLOCAL void setPixelColor(int64 x, int64 y, const char* color, ExceptionSink* xsink);
 
-    //! Get internal wand (for read-only operations)
-    DLLLOCAL MagickWand* getWand() const { return wand; }
-
 private:
     MagickWand* wand;
-    mutable QoreRWLock rwlock;
-    //! Flag set by progress monitor when interrupt is detected
-    std::atomic<bool> interrupted{false};
 
-    //! Set up progress monitor for interruptible operations
+    //! true if the image comes from an untrusted source: only some formats are read and written then
+    bool untrusted = false;
+    mutable QoreThreadLock lock;
+    //! Stops a call that is cancelled or reaches the time limit
+    ImageMonitor monitor;
+
+    //! Returns a copy of the wand, which the caller destroys; takes the lock
+    DLLLOCAL MagickWand* cloneWand() const;
+
+    //! Returns a copy of the images of another object for a call of this object, whose time counts for it then
+    /** The lock of this object must not be held: the source can be the same object
+
+        @return nullptr if an exception was raised
+    */
+    DLLLOCAL MagickWand* cloneSource(const QoreMagickImage& source, ExceptionSink* xsink);
+
+    //! Sets the monitor for the wand and its images and starts the time of the call
     DLLLOCAL void setupProgressMonitor();
-    //! Rebind per-image progress monitors on all images currently in wand to this object
-    DLLLOCAL void rebindImageProgressMonitors();
 
     //! Adds the images that the given wand decoded to this image (module-imagemagick#13)
     /** @return 0 if the images were added, -1 if an exception was raised
@@ -238,21 +251,33 @@ private:
 
         @param path the file that the image is written to, if any
         @param all true if all images are written
+        @param rule the rule for the formats of the call
 
-        @return 0 if the format can be used, -1 if \c PERMISSION-DENIED was raised
+        @return 0 if the format can be used, -1 if an exception was raised
     */
-    DLLLOCAL int checkOutputFormat(const char* path, bool all, ExceptionSink* xsink);
+    DLLLOCAL int checkOutputFormat(const char* path, bool all, FormatRule rule, ExceptionSink* xsink);
+
+    //! Checks the names of the files that writeFiles() makes if each image gets its own, for a sandbox
+    /** The lock must be held
+
+        @return 0 if they can be written, -1 if an exception was raised
+    */
+    DLLLOCAL int checkNumberedFiles(const char* path, bool adjoin, ExceptionSink* xsink);
+
+    //! Sets the format of the current image; the lock must be held
+    /** @return 0 for OK, -1 if an exception was raised: ImageMagick does not know the format
+    */
+    DLLLOCAL int setImageFormat(const char* format, ExceptionSink* xsink);
 
     //! Refuses an image with a montage directory (read from MIFF data), for restricted calling code
     /** The lock must be held
 
-        @return 0 if no image has a directory, -1 if \c PERMISSION-DENIED was raised
+        @return 0 if no image has a directory, -1 if an exception was raised
     */
-    DLLLOCAL int checkNoDirectory(ExceptionSink* xsink);
+    DLLLOCAL int checkNoDirectory(FormatRule rule, ExceptionSink* xsink);
 
-    //! Progress monitor callback - checks for sandbox interrupt
-    static MagickBooleanType progressMonitor(const char* tag, const MagickOffsetType offset,
-                                              const MagickSizeType size, void* client_data);
+    //! Returns the rule for the formats of a call of this object
+    DLLLOCAL FormatRule getFormatRule() const;
 };
 
 #endif // _QORE_IMAGEMAGICK_QOREMAGICKIMAGE_H

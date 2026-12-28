@@ -66,11 +66,11 @@ public class ImageMagickCompositeDataProvider inherits ImageMagickImageActionBas
         MagickImage img = ImageMagickImageActionBase::loadImage(req);
         MagickImage overlay;
         if (req.overlay_path) {
-            overlay = new MagickImage(req.overlay_path);
+            overlay = MagickImage::loadUntrustedFile(req.overlay_path);
         } else if (req.overlay_location) {
-            overlay = new MagickImage(FileLocationHandler::getBinaryFileFromLocation(req.overlay_location));
+            overlay = MagickImage::loadUntrustedData(FileLocationHandler::getBinaryFileFromLocation(req.overlay_location));
         } else if (req.overlay_data) {
-            overlay = new MagickImage(req.overlay_data);
+            overlay = MagickImage::loadUntrustedData(req.overlay_data);
         } else {
             throw "IMAGEMAGICK-COMPOSITE-ERROR", "one of 'overlay_path', 'overlay_data', or "
                 "'overlay_location' must be provided";

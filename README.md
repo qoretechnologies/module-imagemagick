@@ -21,6 +21,7 @@ for Qore by wrapping the ImageMagick MagickWand C API, including:
 - CMake 3.5+
 - C++11 compiler
 - ImageMagick 7.0+ with MagickWand development libraries
+- zlib with its development files
 
 ## Building
 
