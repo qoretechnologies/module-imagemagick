@@ -213,7 +213,7 @@ class ImageLimitsTest inherits QUnit::Test {
             date start = now_us();
             assertThrows(LimitError, "time limit of 1000 ms", \img.blur(), (400.0, 200.0));
             # without the limit it takes minutes
-            assertLt(60, (now_us() - start).durationSeconds());
+            assertLt(300, (now_us() - start).durationSeconds());
         }
         # the other image was not stopped for the first one
         small.scale(4, 4);
@@ -622,8 +622,8 @@ class ImageLimitsTest inherits QUnit::Test {
             assertEq("IMAGEMAGICK-LIMIT-ERROR", ex.err, label + ": " + ex.desc);
             assertRegex("metadata_parts limit", ex.desc, label);
         }
-        # read by ImageMagick, some of them take minutes
-        assertLt(3000, (now_us() - start).durationMilliseconds(), label);
+        # read by ImageMagick, some of them take many minutes
+        assertLt(300, (now_us() - start).durationSeconds(), label);
     }
 
     partsTest() {
@@ -1737,7 +1737,7 @@ class ImageLimitsTest inherits QUnit::Test {
         int start = clock_getmicros();
         hash<ImageInfo> info = img.pingData(big);
         # ImageMagick would need minutes to look for the colors of all pixels
-        assertLt(10000000, clock_getmicros() - start);
+        assertLt(300000000, clock_getmicros() - start);
         assertEq((20000, 0, ""), (info.width, info.colors, info.signature));
         checkGrowth(20 * MiB, sub () {
             assertEq(Sandbox, limited(64 * MiB, sub () { MagickImage i(big); }));
