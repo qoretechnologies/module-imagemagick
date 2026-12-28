@@ -114,6 +114,7 @@ set(CPP_SRC
     src/QoreMagickImage.cpp
     src/QoreMagickDrawing.cpp
     src/ImageMagickHelper.cpp
+    src/ImageMemory.cpp
 )
 
 qore_wrap_qpp_value(QPP_SOURCES METALIST QPP_META_SRC DOXLIST QPP_DOX ${QPP_SRC})

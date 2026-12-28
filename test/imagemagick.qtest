@@ -279,6 +279,7 @@ public class ImageMagickTest inherits QUnit::Test {
 
             MagickImage probe(1, 1, "white");
             hash<ImageInfo> info = probe.pingData(data);
+            assertEq((0, ""), (info.colors, info.signature));
             assertEq(100, info.width);
             assertEq(80, info.height);
         }

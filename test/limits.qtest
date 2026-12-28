@@ -20,6 +20,11 @@
 class ImageLimitsTest inherits QUnit::Test {
     private {
         const LimitError = "IMAGEMAGICK-LIMIT-ERROR";
+        const Sandbox = "SANDBOX-MEMORY-LIMIT";
+        const MiB = 1024 * 1024;
+
+        #! the text of the last error in limited()
+        string error = "";
 
         #! an AVIF file with three images that share a color profile
         const ThreeImages = parse_base64_string(""
@@ -55,6 +60,13 @@ class ImageLimitsTest inherits QUnit::Test {
         addTestCase("time for one call", \timeTest());
         addTestCase("time for reading", \readTimeTest());
         addTestCase("who can set the time", \setTimeTest());
+        addTestCase("memory of a sandbox", \sandboxTest());
+        addTestCase("threads in a sandbox", \sandboxThreadTest());
+        addTestCase("a system without memory", \noMemoryTest());
+        addTestCase("methods that make images larger", \sandboxSizeTest());
+        addTestCase("all methods in a sandbox", \sandboxMethodsTest());
+        addTestCase("profiles, properties and many images in a sandbox", \sandboxExtraTest());
+        addTestCase("reading in a sandbox", \sandboxReadTest());
         set_return_value(main());
     }
 
@@ -1025,5 +1037,484 @@ class ImageLimitsTest inherits QUnit::Test {
         on_exit MagickImage::setTimeLimit(120s);
         user.setTimeLimit(5000);
         assertEq(5000, MagickImage::getLimits().time, "the host sets it");
+    }
+
+    #! runs code in a sandbox with a memory limit; returns "ok" or the error, whose text is in "error"
+    private string limited(int bytes, code c, *SandboxManager manager) {
+        SandboxManager sm = manager ?? new SandboxManager();
+        sm.setMemoryLimit(bytes);
+        Program p(PO_NEW_STYLE);
+        p.setSandboxManager(sm);
+        string rv = "ok";
+        error = "";
+        SandboxManager::callGoverned(auto sub () {
+            try {
+                c();
+            } catch (hash<ExceptionInfo> ex) {
+                rv = ex.err;
+                error = ex.desc ?? "";
+                # one error for a call, however much was refused
+                assertNothing(ex.next);
+            }
+        }, p);
+        return rv;
+    }
+
+    #! runs code in a process of its own that gets no more than "more" bytes of additional address space
+    private static string withoutMemory(string setup, int more, string c) {
+        string path = tmp_location() + "/" + get_random_string(20) + ".q";
+        on_exit unlink(path);
+        File f();
+        f.open2(path, O_CREAT | O_EXCL | O_WRONLY, 0600);
+        f.write(sprintf("%%modern\n%%requires imagemagick\n%%exec-class T\nclass T {\n    constructor() {\n"
+            "        %s\n"
+            "        int size = (map ($1 =~ x/([0-9]+)/)[0].toInt(), File::readTextFile(\"/proc/self/status\")"
+            ".split(\"\\n\"), $1 =~ /^VmSize/)[0] * 1024;\n"
+            "        backquote(sprintf(\"prlimit --pid %%d --as=%%d\", getpid(), size + %d));\n"
+            "        try {\n            %s\n            print(\"ok\");\n"
+            "        } catch (hash<ExceptionInfo> ex) {\n            print(ex.err);\n        }\n    }\n}\n",
+            setup, more, c));
+        f.close();
+        return backquote("qore " + path + " 2>&1");
+    }
+
+    #! a result that is too large is refused before it is made, by the size that it has
+    private assertRefused(int limit, float bytes, code c, string label) {
+        assertEq(Sandbox, limited(limit, c), label);
+        *string needed = (error =~ x/pixels of the image need ([0-9]+) bytes/)[0];
+        assertEq(True, exists needed, label + ": " + error);
+        # the calculation can differ a little from what the library does
+        assertLt(bytes / 100 + 1, abs(needed.toFloat() - bytes), label + ": " + error);
+    }
+
+    #! the size of a pixel with three channels: ImageMagick is built with 1, 2, 4 or 8 bytes for a channel
+    private int getPixelSize() {
+        # what a sandbox counts for an image
+        SandboxManager sm();
+        int size;
+        limited(1024 * MiB, sub () {
+            MagickImage img(1000, 1000, "red");
+            img.flip();
+            size = sm.getMemoryUsage();
+        }, sm);
+        # 3 channels, and a little beside the pixels
+        assertGt(3 * 1000 * 1000 - 1, size);
+        assertEq(0, sm.getMemoryUsage());
+        return size / 1000000;
+    }
+
+    #! returns the peak memory use of the process in bytes, or nothing where this is not known
+    private static *int getPeak(bool reset = False) {
+        try {
+            if (reset) {
+                File f();
+                f.open2("/proc/self/clear_refs", O_WRONLY);
+                f.write("5");
+            }
+            *string line = (map $1, File::readTextFile("/proc/self/status").split("\n"), $1 =~ /^VmHWM/)[0];
+            return line ? (line =~ x/([0-9]+)/)[0].toInt() * 1024 : NOTHING;
+        } catch () {
+            return NOTHING;
+        }
+    }
+
+    private checkGrowth(int bytes, code c, string label) {
+        *int before = getPeak(True);
+        c();
+        *int after = getPeak();
+        if (exists before && exists after) {
+            assertLt(bytes, after - before, label);
+        }
+    }
+
+    sandboxTest() {
+        int image = getPixelSize() * 1000 * 1000;
+        code make = MagickImage sub () {
+            MagickImage rv(1000, 1000, "red");
+            return rv;
+        };
+        assertEq("ok", limited(image + MiB, sub () { make(); }));
+        assertEq(Sandbox, limited(image / 2, sub () { make(); }));
+        # images count as long as they are there
+        assertEq("ok", limited(image + MiB, sub () {
+            for (int i = 0; i < 5; ++i) {
+                MagickImage img = make();
+                assertEq(1000, img.width());
+                remove img;
+            }
+        }));
+        assertEq(Sandbox, limited(image + MiB, sub () {
+            MagickImage a = make();
+            MagickImage b = make();
+            assertEq(a.width(), b.width());
+        }));
+        # an operation needs a second image; if it does not fit, the image stays as it was, and can be used
+        SandboxManager sm();
+        string color;
+        assertEq(Sandbox, limited(image + MiB, sub () {
+            MagickImage img = make();
+            on_exit {
+                img.scale(10, 10);
+                color = img.width() + img.getPixelColor(5, 5);
+            }
+            img.flip();
+        }, sm));
+        assertEq(True, color =~ /^10(1|255|65535),0,0/, color);
+        # the text is still there
+        assertLt(1000, sm.getMemoryUsage());
+        # nothing is read or written on the disk instead
+        checkGrowth(8 * MiB, sub () {
+            assertEq(Sandbox, limited(image, sub () { MagickImage i(20000, 20000, "red"); }));
+        }, "new");
+        assertEq((), glob(dir + "/magick-*") ?? ());
+
+        # an image that code without a limit made is not counted when others use it, what they make of it is
+        MagickImage lent = make();
+        assertEq("ok", limited(MiB, sub () { assertEq(1000, lent.width()); }));
+        assertEq(Sandbox, limited(MiB, sub () { lent.flip(); }));
+        assertEq(1000, lent.width());
+        assertEq("ok", limited(2 * image + MiB, sub () { lent.flip(); }));
+        lent.flip();
+        # an image that a sandbox made can live longer than its code
+        SandboxManager other();
+        {
+            MagickImage kept = make();
+            limited(4 * image, sub () { kept = make(); }, other);
+            assertGt(image - 1, other.getMemoryUsage());
+            kept.flip();
+            assertGt(0, kept.width());
+        }
+        assertEq(0, other.getMemoryUsage());
+
+        # the end of a thread, and a second thread of the sandbox
+        SandboxManager both();
+        assertEq(Sandbox, limited(image + MiB, sub () {
+            MagickImage a = make();
+            Queue q();
+            background sub () {
+                string rv = "ok";
+                try {
+                    make();
+                } catch (hash<ExceptionInfo> ex) {
+                    rv = ex.err;
+                }
+                q.push(rv);
+            }();
+            string rv = q.get();
+            assertEq(1000, a.width());
+            if (rv != "ok") {
+                throw rv;
+            }
+        }, both));
+    }
+
+    sandboxThreadTest() {
+        if (!is_dir("/proc/self/task") || !system("test $(nproc) -lt 2")) {
+            testSkip("this needs /proc and more than one processor");
+        }
+        # ImageMagick has one thread for a call in a sandbox with a memory limit, and its own number for other calls; in
+        # a process of its own, as the threads of an earlier call can still be ending here
+        string program = "%modern\n%requires imagemagick\n"
+            "SandboxManager sm(); sm.setMemoryLimit(256 << 20); Program p(PO_NEW_STYLE); p.setSandboxManager(sm);\n"
+            "code count = int sub () { return glob('/proc/self/task/*').size(); };\n"
+            "code blur = sub () { MagickImage i(1500, 1500, 'red'); i.blur(1.0, 0.5); };\n"
+            "int start = count(); if (!ARGV) { SandboxManager::callGoverned(blur, p); }\n"
+            "int governed = count(); blur(); printf('%d %d', governed - start, count() - governed);\n";
+        string path = dir + "/threads.q";
+        File f();
+        f.open2(path, O_CREAT | O_TRUNC | O_WRONLY);
+        f.write(program);
+        f.close();
+        string command = "qore --exec-mode=ast " + path;
+        if (backquote(command + " plain") == "0 0") {
+            testSkip("ImageMagick was built without threads");
+        }
+        list<string> added = backquote(command).split(" ");
+        assertEq("0", added[0]);
+        assertGt(0, added[1].toInt());
+    }
+
+    noMemoryTest() {
+        if (!is_dir("/proc/self") || system("which prlimit > /dev/null 2>&1")) {
+            testSkip("this needs /proc and prlimit");
+        }
+        assertEq("ok", ImageLimitsTest::withoutMemory("", 300 * MiB, "MagickImage i(1000, 1000, \"red\"); i.flip();"));
+        # the pixels are kept in a file if the system has no memory for them; the process goes on
+        assertEq("ok", ImageLimitsTest::withoutMemory("MagickImage j(10, 10, \"red\"); j.flip();", 60 * MiB,
+            "MagickImage i(6000, 3000, \"red\"); i.setPixelColor(1, 1, \"blue\");"));
+        # in a sandbox, this is an error, and also for a profile
+        string setup = "SandboxManager sm(); sm.setMemoryLimit(1 << 40); Program p(PO_NEW_STYLE); "
+            "p.setSandboxManager(sm); MagickImage j(10, 10, \"red\"); j.flip(); "
+            "binary b = binary(strmul(\"x\", 80 << 20)); ";
+        assertEq(Sandbox, ImageLimitsTest::withoutMemory(setup, 60 * MiB, "SandboxManager::callGoverned(auto sub () { "
+            "MagickImage i(6000, 3000, \"red\"); }, p);"));
+        assertEq(LimitError, ImageLimitsTest::withoutMemory(setup, 60 * MiB, "SandboxManager::callGoverned(auto sub () { "
+            "j.setProfile(\"p\", b); }, p);"));
+    }
+
+    sandboxSizeTest() {
+        int pixel = getPixelSize();
+        int limit = 200 * 200 * pixel * 4 + 4 * MiB;
+        # what makes an image with 20,000 x 20,000 pixels or a large part of it
+        hash<string, hash<auto>> calls = {
+            "resize": {"size": 20000.0 * 20000, "code": sub (MagickImage i) { i.resize(20000, 20000); }},
+            "scale": {"size": 20000.0 * 20000, "code": sub (MagickImage i) { i.scale(20000, 20000); }},
+            "thumbnail": {"size": 20000.0 * 20000, "code": sub (MagickImage i) { i.thumbnail(20000, 20000); }},
+            "adaptiveResize": {"size": 20000.0 * 20000,
+                "code": sub (MagickImage i) { i.adaptiveResize(20000, 20000); }},
+            "sample": {"size": 20000.0 * 20000, "code": sub (MagickImage i) { i.sample(20000, 20000); }},
+            "resample": {"size": 20000.0 * 20000,
+                "code": sub (MagickImage i) { i.setResolution(1.0, 1.0); i.resample(100.0, 100.0); }},
+            # without a resolution, 72 is used
+            "resample 72": {"size": 20000.0 * 20000, "code": sub (MagickImage i) { i.resample(7200.0, 7200.0); }},
+            "liquidRescale": {"size": 20000.0 * 20000,
+                "code": sub (MagickImage i) { i.liquidRescale(20000, 20000); }},
+            "extent": {"size": 20000.0 * 20000, "code": sub (MagickImage i) { i.extent(20000, 20000); }},
+            "splice": {"size": 20200.0 * 20200, "code": sub (MagickImage i) { i.splice(20000, 20000, 0, 0); }},
+            "border": {"size": 20200.0 * 20200, "code": sub (MagickImage i) { i.border("red", 10000, 10000); }},
+            "frame": {"size": 20200.0 * 20200, "code": sub (MagickImage i) { i.frame("red", 10000, 10000, 1, 1); }},
+            "shear x": {"size": 200 * (1 + tan(89 * M_PI / 180)) * 200,
+                "code": sub (MagickImage i) { i.shear(89.0, 0.0, "red"); }},
+            "shear y": {"size": 200.0 * 200 * (1 + tan(89 * M_PI / 180)),
+                "code": sub (MagickImage i) { i.shear(0.0, 89.0, "red"); }},
+            "wave": {"size": 200.0 * 30200, "code": sub (MagickImage i) { i.wave(15000.0, 100.0); }},
+            "wave up": {"size": 200.0 * 30200, "code": sub (MagickImage i) { i.wave(-15000.0, 100.0); }},
+        };
+        foreach hash<auto> i in (calls.pairIterator()) {
+            checkGrowth(20 * MiB, sub () {
+                code c = i.value.code;
+                assertRefused(limit, i.value.size * pixel, sub () {
+                    MagickImage img(200, 200, "red");
+                    c(img);
+                }, i.key);
+            }, i.key);
+        }
+        # the same methods with a result that fits
+        hash<string, code> small = {
+            "resize": sub (MagickImage i) { i.resize(210, 200); },
+            "scale": sub (MagickImage i) { i.scale(210, 200); },
+            "thumbnail": sub (MagickImage i) { i.thumbnail(210, 200); },
+            "adaptiveResize": sub (MagickImage i) { i.adaptiveResize(210, 200); },
+            "sample": sub (MagickImage i) { i.sample(210, 200); },
+            "resample": sub (MagickImage i) { i.resample(75.0, 72.0); },
+            "extent": sub (MagickImage i) { i.extent(210, 200); },
+            "splice": sub (MagickImage i) { i.splice(10, 1, 0, 0); },
+            "border": sub (MagickImage i) { i.border("red", 5, 5); },
+            "frame": sub (MagickImage i) { i.frame("red", 5, 5, 1, 1); },
+            "shear": sub (MagickImage i) { i.shear(5.0, 5.0, "red"); },
+            "wave": sub (MagickImage i) { i.wave(5.0, 100.0); },
+            "rotate": sub (MagickImage i) { i.rotate(45.0, "red"); },
+        };
+        foreach hash<auto> i in (small.pairIterator()) {
+            assertEq("ok", limited(limit + 4 * MiB, sub () {
+                MagickImage img(200, 200, "red");
+                i.value(img);
+                assertGt(200, img.width() + img.height() - 200, i.key);
+            }), i.key);
+        }
+        # a rotation is as large as its result: 2000 x 10 pixels by 45 degrees are 1421 x 1421
+        foreach list<int> l in ((2000, 10), (10, 2000)) {
+            foreach float degrees in (45.0, -45.0, 135.0) {
+                assertRefused(1300 * 1300 * pixel, 2010.0 * 2010 / 2 * pixel, sub () {
+                    MagickImage img(l[0], l[1], "red");
+                    img.rotate(degrees, "red");
+                }, sprintf("%d x %d by %d", l[0], l[1], degrees));
+            }
+        }
+        assertEq("ok", limited(1300 * 1300 * pixel, sub () {
+            MagickImage img(2000, 10, "red");
+            img.rotate(180.0, "red");
+        }));
+    }
+
+    #! every method that makes a new image of the old one is counted, whatever threads ImageMagick uses for it
+    sandboxMethodsTest() {
+        hash<string, code> calls = {
+            "crop": sub (MagickImage i) { i.crop(990, 990, 1, 1); },
+            "chop": sub (MagickImage i) { i.chop(5, 5, 1, 1); },
+            "shave": sub (MagickImage i) { i.shave(2, 2); },
+            "flip": sub (MagickImage i) { i.flip(); },
+            "flop": sub (MagickImage i) { i.flop(); },
+            "transpose": sub (MagickImage i) { i.transpose(); },
+            "transverse": sub (MagickImage i) { i.transverse(); },
+            "rotate": sub (MagickImage i) { i.rotate(90.0, "red"); },
+            "blur": sub (MagickImage i) { i.blur(1.0, 0.5); },
+            "gaussianBlur": sub (MagickImage i) { i.gaussianBlur(1.0, 0.5); },
+            "sharpen": sub (MagickImage i) { i.sharpen(1.0, 0.5); },
+            "unsharpMask": sub (MagickImage i) { i.unsharpMask(1.0, 0.5, 1.0, 0.05); },
+            "motionBlur": sub (MagickImage i) { i.motionBlur(1.0, 0.5, 10.0); },
+            "enhance": sub (MagickImage i) { i.enhance(); },
+            "charcoal": sub (MagickImage i) { i.charcoal(1.0, 0.5); },
+            "edge": sub (MagickImage i) { i.edge(1.0); },
+            "emboss": sub (MagickImage i) { i.emboss(1.0, 0.5); },
+            "shade": sub (MagickImage i) { i.shade(True, 30.0, 30.0); },
+            "swirl": sub (MagickImage i) { i.swirl(10.0); },
+            "implode": sub (MagickImage i) { i.implode(0.1); },
+            "despeckle": sub (MagickImage i) { i.despeckle(); },
+            "addNoise": sub (MagickImage i) { i.addNoise(IM_NOISE_GAUSSIAN); },
+            "copy": sub (MagickImage i) {
+                MagickImage c = i.copy();
+                c.setPixelColor(1, 1, "blue");
+            },
+        };
+        int image = getPixelSize() * 1000 * 1000;
+        foreach hash<auto> i in (calls.pairIterator()) {
+            assertEq(Sandbox, limited(image + image / 2, sub () {
+                MagickImage img(1000, 1000, "red");
+                i.value(img);
+            }), i.key);
+            SandboxManager sm();
+            assertEq("ok", limited(16 * image, sub () {
+                MagickImage img(1000, 1000, "red");
+                i.value(img);
+                # the result is counted; one without colors has a third of the size
+                assertGt(image * 3 / 10, sm.getMemoryUsage(), i.key);
+            }, sm), i.key);
+            assertEq(0, sm.getMemoryUsage(), i.key);
+        }
+    }
+
+    sandboxExtraTest() {
+        binary profile = binary(strmul("x", MiB));
+        SandboxManager sm();
+        assertEq("ok", limited(16 * MiB, sub () {
+            MagickImage img(2, 2, "red");
+            for (int i = 0; i < 10; ++i) {
+                img.setProfile("p" + i, profile);
+            }
+            assertGt(10 * MiB, sm.getMemoryUsage());
+            # what replaces another one, and what is removed
+            for (int i = 0; i < 30; ++i) {
+                img.setProfile("p0", profile);
+            }
+            img.strip();
+            for (int i = 0; i < 10; ++i) {
+                img.setProfile("q" + i, profile);
+            }
+            assertEq(MiB, img.getProfile("q9").size());
+        }, sm));
+        assertEq(Sandbox, limited(16 * MiB, sub () {
+            MagickImage img(2, 2, "red");
+            for (int i = 0; i < 16; ++i) {
+                img.setProfile("p" + i, profile);
+            }
+        }));
+        string text = strmul("y", MiB);
+        assertEq(Sandbox, limited(16 * MiB, sub () {
+            MagickImage img(2, 2, "red");
+            for (int i = 0; i < 16; ++i) {
+                img.setProperty("note" + i, text);
+            }
+        }));
+        assertEq("ok", limited(16 * MiB, sub () {
+            MagickImage img(2, 2, "red");
+            for (int i = 0; i < 40; ++i) {
+                img.setProperty("note", text);
+                img.deleteProperty("note");
+            }
+        }));
+        # a copy has its own
+        assertEq(Sandbox, limited(16 * MiB, sub () {
+            MagickImage img(2, 2, "red");
+            img.setProfile("p", binary(strmul("x", 6 * MiB)));
+            list<MagickImage> l = map img.copy(), xrange(0, 3);
+            assertEq(3, l.size());
+        }));
+        # many small images, in one object and in many
+        string many = strmul("P5\n1 1\n255\nx", 1000);
+        assertEq(Sandbox, limited(4 * MiB, sub () { MagickImage i(binary(many)); }));
+        string file = dir + "/many.pgm";
+        File f();
+        f.open2(file, O_CREAT | O_TRUNC | O_WRONLY);
+        f.write(many);
+        f.close();
+        SandboxManager files();
+        files.addFilesystemAllowedPath(dir, QSEC_READ);
+        assertEq(Sandbox, limited(4 * MiB, sub () { MagickImage i(file); }, files));
+        SandboxManager counted();
+        assertEq("ok", limited(128 * MiB, sub () {
+            # each image counts with 16 KiB, wherever it comes from
+            MagickImage i(binary(many));
+            assertEq(1000, i.numberImages());
+            assertGt(1000 * 16 * 1024, counted.getMemoryUsage());
+            int one = counted.getMemoryUsage();
+            i.readData(binary(many));
+            assertEq(2000, i.numberImages());
+            assertGt(one * 19 / 10, counted.getMemoryUsage());
+            # all are counted again, whichever of them is the current one
+            i.setIteratorIndex(1999);
+            i.setProperty("note", "text");
+            i.setProfile("p", profile);
+            assertGt(2000 * 16 * 1024 + MiB, counted.getMemoryUsage());
+        }, counted));
+        # what replaces something is counted twice only for a time
+        assertEq("ok", limited(128 * MiB, sub () {
+            MagickImage img(2, 2, "red");
+            for (int i = 0; i < 50; ++i) {
+                img.setProfile("p", profile);
+                assertLt(5 * MiB, counted.getMemoryUsage());
+            }
+        }, counted));
+        assertEq("ok", limited(128 * MiB, sub () {
+            list<MagickImage> l = map new MagickImage(1, 1, "red"), xrange(1000);
+            assertEq(1000, l.size());
+            assertGt(1000 * 16 * 1024, counted.getMemoryUsage());
+        }, counted));
+        assertEq(Sandbox, limited(4 * MiB, sub () {
+            list<MagickImage> l = map new MagickImage(1, 1, "red"), xrange(1000);
+            assertEq(1000, l.size());
+        }));
+    }
+
+    sandboxReadTest() {
+        int pixel = getPixelSize();
+        MagickImage img(1000, 1000, "red");
+        SandboxManager sm();
+        sm.addFilesystemAllowedPath(dir, QSEC_READ);
+        foreach string format in ("PNG", "JPEG", "GIF", "TIFF", "BMP", "PPM") {
+            binary data;
+            try {
+                data = img.toData(format);
+            } catch (hash<ExceptionInfo> ex) {
+                # not in all builds
+                continue;
+            }
+            string path = dir + "/s." + format.lwr();
+            File f();
+            f.open2(path, O_CREAT | O_TRUNC | O_WRONLY);
+            f.write(data);
+            f.close();
+            foreach code c in ((sub () { MagickImage i(data); }, sub () { MagickImage i(path); },
+                sub () { MagickImage i(data, format); })) {
+                assertEq(Sandbox, limited(2 * MiB, c, sm), format);
+                assertEq("ok", limited(3000000 * pixel + 8 * MiB, c, sm), format);
+            }
+            # only the header is read
+            assertEq("ok", limited(2 * MiB, sub () { assertEq(1000, img.pingData(data).width); }), format);
+        }
+        # a header that names more than the data has: refused before any pixel is there
+        binary big = <474946383961204e204e800000ff0000000000> + <2c00000000204e204e00> + <0202440100> + <3b>;
+        int start = clock_getmicros();
+        hash<ImageInfo> info = img.pingData(big);
+        # ImageMagick would need minutes to look for the colors of all pixels
+        assertLt(10000000, clock_getmicros() - start);
+        assertEq((20000, 0, ""), (info.width, info.colors, info.signature));
+        checkGrowth(20 * MiB, sub () {
+            assertEq(Sandbox, limited(64 * MiB, sub () { MagickImage i(big); }));
+        }, "header");
+        # several pages together
+        string pages = strmul("P5\n600 600\n255\n" + strmul("x", 360000), 8);
+        assertEq(Sandbox, limited(6 * 360000 * pixel / 3, sub () { MagickImage i(binary(pages)); }));
+        assertEq("ok", limited(12 * 360000 * pixel, sub () {
+            MagickImage i(binary(pages));
+            assertEq(8, i.numberImages());
+        }));
+        # the size of all pages with all their channels
+        assertRefused(6 * 360000 * pixel / 3, 8.0 * 360000 * pixel / 3, sub () { MagickImage i(binary(pages)); },
+            "pages");
+        string colors = "P6\n1500 1500\n255\n" + strmul("x", 3 * 2250000);
+        assertRefused(2250000 * pixel * 3 / 4, 2250000.0 * pixel, sub () { MagickImage i(binary(colors)); }, "colors");
+        # data that is no image has its own error
+        assertEq("IMAGEMAGICK-ERROR", limited(16 * MiB, sub () { MagickImage i(<00010203>); }));
     }
 }

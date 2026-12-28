@@ -7,7 +7,8 @@
     Errors are raised as \c IMAGEMAGICK-ERROR exceptions with descriptive messages from the ImageMagick library.
 
     An image or a call that exceeds one of the limits for memory, files, size, number of images or time is refused with
-    \c IMAGEMAGICK-LIMIT-ERROR, which names the limit (see @ref imagemagicklimits).
+    \c IMAGEMAGICK-LIMIT-ERROR, which names the limit (see @ref imagemagicklimits).  In a sandbox with a memory limit, an
+    image that does not fit is refused with \c SANDBOX-MEMORY-LIMIT (see @ref imagemagicksandboxmemory).
 
     @par Error handling example:
     @code{.py}

@@ -79,9 +79,20 @@ public:
     */
     DLLLOCAL bool check(ExceptionSink* xsink);
 
+    //! Stops the call as the sandbox has no memory for it; called in the thread of the call
+    /** @param xsink the exception, which check() raises
+    */
+    DLLLOCAL void refuse(ExceptionSink& xsink);
+
+    DLLLOCAL ImageMonitor() = default;
+    DLLLOCAL ~ImageMonitor();
+
 private:
     //! why the call was stopped
-    enum : int { None = 0, Cancelled = 1, Expired = 2 };
+    enum : int { None = 0, Cancelled = 1, Expired = 2, Refused = 3 };
+
+    //! the exception for memory that was refused
+    ExceptionSink refusal;
 
     std::atomic<int> stopped{None};
     //! the end of the call's time in milliseconds

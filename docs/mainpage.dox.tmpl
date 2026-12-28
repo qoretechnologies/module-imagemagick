@@ -59,8 +59,9 @@
 
     ImageMagick reads a font that is the name of an existing file as this file, before it looks for a registered font.
     For code that may not read a file with this name, a font without a path is only looked up among the registered fonts
-    (@ref Qore::ImageMagick::MagickImage::queryFonts() "MagickImage::queryFonts()"): the result is the same whether or
-    not there is such a file, and the default font is used if the name is not registered.
+    (@ref Qore::ImageMagick::MagickImage::queryFonts() "MagickImage::queryFonts()"), whether or not there is such a
+    file, and the default font is used if the name is not registered.  For a font that is one of several in its file (a
+    collection, or a variable font), the first one of the file is used if there is a file with the name of the font.
 
     The code that decides is that of the caller of the module code that calls these classes, not the module's own
     %Program: a user module that restricted code calls (with or without a lent object) is refused the paths that it
@@ -207,6 +208,23 @@ binary png = img.toData("PNG");
     - A read that is refused or stopped adds no images.  After an operation that was stopped, the image can still be
       used, but a part of its pixels can be changed already.  The temporary files are removed in each case, but a process that
       is killed leaves them behind (their names start with \c magick-).
+    - A write that fails or is stopped can leave an empty file or a part of one.
+
+    @subsection imagemagicksandboxmemory Memory of a Sandbox
+
+    If a sandbox with a memory limit governs the calling code, the memory of its images counts for this limit, and what
+    does not fit is refused with \c SANDBOX-MEMORY-LIMIT:
+    - The pixels count as long as ImageMagick keeps them, also what an operation needs while it runs: an operation that
+      makes a new image, such as @ref Qore::ImageMagick::MagickImage::resize() "MagickImage::resize()", needs the old
+      and the new one together.  A pixel needs 2 or 4 bytes for each channel, as ImageMagick was built.
+    - What an image has beside its pixels counts, too: profiles, properties and about 16 KiB for the image itself.
+    - The size of an image is checked before it is decoded, for all images of the file or value together, and the size
+      of a result before an operation starts.  Such an image is never kept in files instead.
+    - After an operation that was refused, the image can still be used.
+    - ImageMagick uses one thread for such a call, so the call can take several times longer.
+
+    The limits above hold for sandboxed code as well.  Memory that image libraries use for themselves while they read or
+    write a format does not count.
 
     @section imagemagickqlibmodules Qore User Modules
 

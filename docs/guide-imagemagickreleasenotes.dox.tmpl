@@ -54,6 +54,11 @@
       which are refused with \c IMAGEMAGICK-LIMIT-ERROR (see @ref imagemagicklimits,
       @ref Qore::ImageMagick::MagickImage::getLimits() "MagickImage::getLimits()" and
       @ref Qore::ImageMagick::MagickImage::setTimeLimit() "MagickImage::setTimeLimit()")
+    - the memory of images counts for the memory limit of the sandbox that governs the calling code (see
+      @ref imagemagicksandboxmemory)
+    - @ref Qore::ImageMagick::MagickImage::pingFile() "MagickImage::pingFile()" and
+      @ref Qore::ImageMagick::MagickImage::pingData() "MagickImage::pingData()" only use the header: \c colors is 0 and
+      \c signature is empty, which had values without a meaning before
     - an image that was read in an explicit format is written in the format that is set or given later; it was always
       written in the format that it was read in
 */

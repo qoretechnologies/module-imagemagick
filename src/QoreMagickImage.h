@@ -29,6 +29,7 @@
 
 #include "imagemagick-module.h"
 #include "ImageMagickHelper.h"
+#include "ImageMemory.h"
 
 #include <atomic>
 
@@ -226,6 +227,24 @@ private:
     mutable QoreThreadLock lock;
     //! Stops a call that is cancelled or reaches the time limit
     ImageMonitor monitor;
+    //! What the images need beside their pixels
+    ImageAccount account;
+    //! The size of \c account when all was counted last
+    size_t counted_size = 0;
+
+    //! Counts the memory for a property or a profile, if a sandbox with a memory limit governs the calling code
+    /** The lock must be held
+
+        @return 0 for OK, -1 if an exception was raised
+    */
+    DLLLOCAL int addExtraMemory(size_t bytes, ExceptionSink* xsink);
+
+    //! Checks if an image of the given size with the channels of the current one fits into the memory limit of a sandbox
+    /** The lock must be held; the memory is not allocated, as ImageMagick does this for the pixels when it needs them
+
+        @return 0 if it fits, -1 if an exception was raised
+    */
+    DLLLOCAL int checkNewSize(double width, double height, ExceptionSink* xsink);
 
     //! Returns a copy of the wand, which the caller destroys; takes the lock
     DLLLOCAL MagickWand* cloneWand() const;
