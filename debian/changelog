@@ -1,3 +1,9 @@
+qore-imagemagick-module (1.1.0~git20261228.1-0qore1~ubuntu26.04) UNRELEASED; urgency=medium
+
+  * New version: limits, and images from untrusted sources.
+
+ -- David Nichols <david@qore.org>  Mon, 28 Dec 2026 13:45:00 +0100
+
 qore-imagemagick-module (1.0.0~git20260928.1-0qore2~ubuntu26.04) UNRELEASED; urgency=medium
 
   * Allow valid Qore source-fallback diagnostics in compiler autopkgtests

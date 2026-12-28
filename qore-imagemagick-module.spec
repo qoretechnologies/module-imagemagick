@@ -11,7 +11,7 @@
 %bcond_without tests
 %bcond_without docs
 Name: qore-imagemagick-module
-Version: 1.0.0
+Version: 1.1.0
 Release: 1%{?dist}
 Summary: Image processing and conversion providers for Qore
 License: MIT
@@ -128,5 +128,8 @@ qore-data-provider-i18n --no-color --check-source-tree --require-standard-locale
 %doc %{_docdir}/%{name}-doc/
 %endif
 %changelog
+* Mon Dec 28 2026 David Nichols <david@qore.org> - 1.1.0-1
+- New version: limits, and images from untrusted sources.
+
 * Thu Oct 01 2026 David Nichols <david@qore.org> - 1.0.0-1
 - Package native and AOT modules, resources, documentation and offline tests.

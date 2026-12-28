@@ -182,7 +182,7 @@ const IM_NOISE_RANDOM = "Random";
 //! The limits for images
 /** They hold for the whole process; see @ref imagemagicklimits
 
-    @since %imagemagick 1.0
+    @since %imagemagick 1.1
 */
 hashdecl Qore::ImageMagick::ImageLimits {
     //! The memory for pixels in bytes, for all images of the process together

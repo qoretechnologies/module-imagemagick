@@ -28,12 +28,12 @@
 %requires FileLocationHandler >= 3.12
 %requires Util
 %requires Mime
-%requires imagemagick
+%requires imagemagick >= 1.1
 
 %modern
 
 module ImageMagickDataProvider {
-    version = "1.0";
+    version = "1.1";
     desc = "Qore ImageMagick data provider module";
     author = "Qore Technologies, s.r.o.";
     url = "https://github.com/qoretechnologies/module-imagemagick";
@@ -2215,12 +2215,8 @@ module ImageMagickDataProvider {
 
 /** @page imagemagickdataproviderreleasenotes ImageMagickDataProvider Release Notes
 
-    @section imagemagickdataproviderv10 ImageMagickDataProvider Module Version 1.0
-    - initial release
-    - the paths, locations and font files that the actions' requests give are refused with \c PERMISSION-DENIED
-      before they are used if the calling code is restricted from the file system, also when the host created the
-      provider and gave it to that code (see @ref imagemagickdataprovider_caller_paths,
-      <a href="https://github.com/qoretechnologies/module-imagemagick/issues/8">issue 8</a>)
+    @section imagemagickdataproviderv11 ImageMagickDataProvider Module Version 1.1
+    - needs version 1.1 of the \c imagemagick module
     - the actions read images in the formats PNG, JPEG, GIF, WebP, TIFF, BMP, ICO, HEIC, AVIF, PNM and TGA for all
       code; they no longer read SVG, PDF, PostScript, EPS, PSD, EXR and the other formats of ImageMagick.  Convert SVG
       data with the \c svg/to-png action of the \c CairoDataProvider module and pages of PDF data with the
@@ -2228,6 +2224,13 @@ module ImageMagickDataProvider {
     - the actions write images only in the formats that they offer and some similar ones, also if the format comes from
       the ending of \c output_path; they no longer offer the output formats APNG and SVG, which ImageMagick writes
       with other programs, and XCF, DNG, DJVU and the raw formats of cameras, which it cannot write
+
+    @section imagemagickdataproviderv10 ImageMagickDataProvider Module Version 1.0
+    - initial release
+    - the paths, locations and font files that the actions' requests give are refused with \c PERMISSION-DENIED
+      before they are used if the calling code is restricted from the file system, also when the host created the
+      provider and gave it to that code (see @ref imagemagickdataprovider_caller_paths,
+      <a href="https://github.com/qoretechnologies/module-imagemagick/issues/8">issue 8</a>)
 */
 
 public namespace ImageMagickDataProvider {
