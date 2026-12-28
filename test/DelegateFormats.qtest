@@ -630,6 +630,29 @@ string sub write(*binary data, *string format, string path) {
         return p;
     }
 
+    #! returns the given formats that this ImageMagick can write; PNG must be one of them
+    /** a format can be missing, or ImageMagick can know it without an encoder for it
+    */
+    private list<string> getWritable(list<string> formats) {
+        list<string> rv = ();
+        foreach string format in (formats) {
+            if (!known_formats{format}) {
+                continue;
+            }
+            try {
+                (new MagickImage(4, 4, "red")).toData(format);
+            } catch (hash<ExceptionInfo> ex) {
+                if (ex.desc =~ /no encode delegate/) {
+                    continue;
+                }
+                rethrow;
+            }
+            push rv, format;
+        }
+        assertTrue(inlist("PNG", rv), "PNG can be written");
+        return rv;
+    }
+
     #! for restricted code and images from untrusted sources, a format writes the given file, and no other one
     private testWrittenFormats() {
         string out = dir + "/written";
@@ -775,7 +798,7 @@ string sub write(*binary data, *string format, string path) {
         }.pairIterator()) {
             img.setProperty(i.key, i.value);
         }
-        foreach string format in ("PNG", "JPEG", "RGB", "TIFF", "PS", "MIFF") {
+        foreach string format in (getWritable(("PNG", "JPEG", "RGB", "TIFF", "PS", "MIFF"))) {
             string file = "o." + format.lwr();
             img.setFormat(format);
             img.writeFile(out + "/" + file);
@@ -855,7 +878,7 @@ string sub write(*binary data, *string format, string path) {
         };
         int checked = 0;
         int single = 0;
-        foreach string format in ("PNG", "GIF", "PDF") {
+        foreach string format in (getWritable(("PNG", "GIF", "PDF"))) {
             foreach string name in ("a.png", "a", "a.png.gz", ".png", "a.", "a-5.png", "d.x/a", "d.x/a.png", "a.svgz",
                 "a.gif", "a.xyz", "A.PNG", "a b.png") {
                 foreach bool adjoin in (True, False) {
@@ -946,6 +969,8 @@ string sub write(*binary data, *string format, string path) {
 
     #! a text is only a text, with all versions of ImageMagick
     private testTexts() {
+        # no font is given if ImageMagick and the actions have their default fonts
+        *string font;
         MagickImage blank(200, 40, "white");
         binary white = blank.toData("PNG");
         AbstractDataProvider root = new ImageMagickDataProvider();
@@ -954,25 +979,55 @@ string sub write(*binary data, *string format, string path) {
         hash<string, code<string(string)>> calls = {
             "annotate action": string sub (string text) {
                 return (new MagickImage(annotate.doRequest({"data": white, "x": 5.0, "y": 20.0, "output_format": "PNG",
-                    "text": text}).data)).signature();
+                    "text": text} + (font ? {"font": font} : {})).data)).signature();
             },
             "draw action": string sub (string text) {
                 return (new MagickImage(draw.doRequest({"data": white, "output_format": "PNG",
-                    "operations": ({"type": "text", "x": 5.0, "y": 20.0, "text": text},)}).data)).signature();
+                    "operations": ({"type": "text", "x": 5.0, "y": 20.0, "text": text},)}
+                    + (font ? {"font": font} : {})).data)).signature();
             },
             "annotate()": string sub (string text) {
                 MagickImage img(200, 40, "white");
-                img.annotate(text, 5.0, 20.0);
+                img.annotate(text, 5.0, 20.0, 0.0, font ?? "");
                 return img.signature();
             },
             "annotation()": string sub (string text) {
                 MagickImage img(200, 40, "white");
                 MagickDrawing dw();
+                if (font) {
+                    dw.setFont(font);
+                }
                 dw.annotation(5.0, 20.0, text);
                 img.draw(dw);
                 return img.signature();
             },
         };
+        # a default font can be missing: a registered font is used then, whose file can be missing, too
+        code<bool()> can_draw = bool sub () {
+            try {
+                bool drawn = False;
+                foreach hash<auto> i in (calls.pairIterator()) {
+                    code<string(string)> call = i.value;
+                    # all are called, as each one can have another default font; the font can have no glyph for the text
+                    if (call("x") != call("xx")) {
+                        drawn = True;
+                    }
+                }
+                return drawn;
+            } catch (hash<ExceptionInfo> ex) {
+                if (ex.desc !~ /unable to read font/) {
+                    rethrow;
+                }
+                return False;
+            }
+        };
+        list<string> fonts = MagickImage::queryFonts();
+        while (!can_draw()) {
+            if (!fonts) {
+                testSkip("ImageMagick has no font that it can draw a text with");
+            }
+            font = shift fonts;
+        }
         string file = writeTestFile("text", binary("another text"));
         # if the first text were replaced, it would look as the second one
         list<list<string>> texts = (

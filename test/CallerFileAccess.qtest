@@ -642,17 +642,31 @@ list<string> sub fonts(string font, binary data) {
             ("image/resize", {"data": image_data, "width": 4, "height": 4}),
             ("image/composite", {"data": image_data, "overlay_data": image_data, "x": 0, "y": 0}),
             # a registered font, or a font name that names no file, is not a path
-            ("image/annotate", {"data": image_data, "text": "x", "x": 1.0, "y": 5.0}),
             ("image/draw", {"data": image_data, "font_family": "Courier", "operations": ({"type": "line", "sx": 0,
                 "sy": 0, "ex": 4, "ey": 4},)}),
             ("info/get", {"data": image_data}),
             ("convert/format", {"data": image_data, "format": "JPEG"}),
         );
+        # without a font, the action uses its own one, or ImageMagick's default font if that one is not registered; if
+        # both are missing, no text can be drawn
+        hash<auto> annotate_req = {"data": image_data, "text": "x", "x": 1.0, "y": 5.0};
+        bool have_font = MagickImage::queryFonts("DejaVu-Sans").size() > 0;
+        if (!have_font) {
+            try {
+                (new MagickImage(image_data)).annotate("x", 1.0, 5.0);
+                have_font = True;
+            } catch (hash<ExceptionInfo> ex) {
+                assertRegex("unable to read font", ex.desc, "no default font " + mode);
+            }
+        }
+        if (have_font) {
+            push reqs, ("image/annotate", annotate_req);
+        }
         # a registered font name is not a path (an unknown name is read as a file by ImageMagick, which fails where no
         # fallback font is configured)
         *string registered = MagickImage::queryFonts()[0];
         if (registered) {
-            push reqs, ("image/annotate", {"data": image_data, "text": "x", "x": 1.0, "y": 5.0, "font": registered});
+            push reqs, ("image/annotate", annotate_req + {"font": registered});
         }
         foreach list<auto> r in (reqs) {
             foreach string kind in ("nofs", "sandbox") {
