@@ -235,8 +235,7 @@ class DrawingThreadsTest inherits QUnit::Test {
 
     #! Returns the memory of the process in bytes
     private static int getMemory() {
-        File f();
-        f.open2("/proc/self/statm");
-        return f.readLine().split(" ")[1].toInt() * 4096;
+        # given in kB, so the size of a page does not matter
+        return (ReadOnlyFile::readTextFile("/proc/self/status") =~ x/VmRSS:\s+(\d+) kB/)[0].toInt() * 1024;
     }
 }
