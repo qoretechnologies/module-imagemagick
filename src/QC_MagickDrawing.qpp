@@ -312,14 +312,17 @@ nothing MagickDrawing::skewY(float degrees) [flags=NAMED_ARGS] {
 // --- State ---
 
 //! Pushes the drawing context state (saves current settings)
-/**
+/** While the drawing is drawn, each push() without a pop() needs as much memory again as the whole drawing, or more;
+    therefore a drawing can have up to 16 of them.  The number of all calls has no limit.
+
+    @throw IMAGEMAGICK-LIMIT-ERROR there are already 16 calls of push() without a pop()
 */
 nothing MagickDrawing::push() {
     dw->push(xsink);
 }
 
 //! Pops the drawing context state (restores saved settings)
-/**
+/** Has no effect if there was no push() before.
 */
 nothing MagickDrawing::pop() {
     dw->pop(xsink);
