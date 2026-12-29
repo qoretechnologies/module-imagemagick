@@ -138,6 +138,9 @@ class DrawingWandHelper {
 public:
     DLLLOCAL DrawingWandHelper() : dw(NewDrawingWand()) {}
 
+    //! Takes over the given wand
+    DLLLOCAL explicit DrawingWandHelper(DrawingWand* dw) : dw(dw) {}
+
     DLLLOCAL ~DrawingWandHelper() {
         if (dw) {
             DestroyDrawingWand(dw);

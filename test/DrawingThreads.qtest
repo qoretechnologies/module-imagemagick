@@ -1,0 +1,242 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+# Copyright (C) 2026 Qore Technologies, s.r.o.
+
+# Several threads can use one drawing
+
+%modern
+%no-child-restrictions
+
+%requires QUnit
+%requires reflection
+%requires imagemagick
+
+%exec-class DrawingThreadsTest
+
+class DrawingThreadsTest inherits QUnit::Test {
+    private {
+        const Threads = 8;
+        const Points = 60;
+    }
+
+    constructor() : Test("DrawingThreadsTest", "1.0") {
+        addTestCase("many threads draw points", \pointTest());
+        addTestCase("each call of a drawing beside itself and the others", \callTest());
+        addTestCase("a drawing is drawn while it grows", \growTest());
+        addTestCase("a drawing is drawn between push() and pop()", \stateTest());
+        addTestCase("a drawing is drawn while its settings are saved and restored", \saveTest());
+        addTestCase("an empty drawing", \emptyTest());
+        set_return_value(main());
+    }
+
+    #! Runs a call in several threads that start together; the code of an exception is returned
+    private static list<string> run(list<code> calls) {
+        Counter start(1);
+        Counter done();
+        Queue errors();
+        code thread = sub (code call) {
+            on_exit done.dec();
+            start.waitForZero();
+            try {
+                call();
+            } catch (hash<ExceptionInfo> ex) {
+                errors.push(ex.err);
+            }
+        };
+        foreach code call in (calls) {
+            done.inc();
+            background thread(call);
+        }
+        start.dec();
+        done.waitForZero();
+        list<string> rv = ();
+        while (errors.size()) {
+            rv += errors.get();
+        }
+        return rv;
+    }
+
+    #! Returns the pixels of a drawing on a white image, one byte for each
+    private static binary pixels(MagickDrawing drawing, int width, int height) {
+        MagickImage img(width, height, "white");
+        img.draw(drawing);
+        return img.toData("GRAY");
+    }
+
+    private static MagickDrawing blackDrawing() {
+        MagickDrawing drawing();
+        drawing.setFillColor("black");
+        return drawing;
+    }
+
+    pointTest() {
+        MagickDrawing drawing = blackDrawing();
+        code draw = sub (int y) {
+            for (int x = 0; x < Points; ++x) {
+                drawing.point(x.toFloat(), y.toFloat());
+            }
+        };
+        list<code> calls = ();
+        for (int i = 0; i < Threads; ++i) {
+            calls += point_call(draw, i);
+        }
+        assertEq((), run(calls));
+        # no point is lost
+        assertEq(strmul("00", Points * Threads), pixels(drawing, Points, Threads).toHex());
+    }
+
+    #! Returns a call that has its own row
+    private static code point_call(code draw, int row) {
+        return sub () { draw(row); };
+    }
+
+    callTest() {
+        list<hash<PointInfo>> points = map <PointInfo>{"x": $1.toFloat(), "y": 20.0 + $1}, xrange(0, 3);
+        hash<string, code> calls = {
+            "setFont": sub (MagickDrawing d) { d.setFont("Helvetica"); },
+            "setFontSize": sub (MagickDrawing d) { d.setFontSize(12.0); },
+            "setFontFamily": sub (MagickDrawing d) { d.setFontFamily("Helvetica"); },
+            "setFontWeight": sub (MagickDrawing d) { d.setFontWeight(400); },
+            "setFontStyle": sub (MagickDrawing d) { d.setFontStyle("italic"); },
+            "setFillColor": sub (MagickDrawing d) { d.setFillColor("black"); },
+            "setStrokeColor": sub (MagickDrawing d) { d.setStrokeColor("none"); },
+            "setStrokeWidth": sub (MagickDrawing d) { d.setStrokeWidth(1.0); },
+            "setFillOpacity": sub (MagickDrawing d) { d.setFillOpacity(1.0); },
+            "setStrokeOpacity": sub (MagickDrawing d) { d.setStrokeOpacity(1.0); },
+            "line": sub (MagickDrawing d) { d.line(0.0, 20.0, 5.0, 20.0); },
+            "rectangle": sub (MagickDrawing d) { d.rectangle(0.0, 20.0, 5.0, 25.0); },
+            "roundRectangle": sub (MagickDrawing d) { d.roundRectangle(0.0, 20.0, 5.0, 25.0, 1.0, 1.0); },
+            "circle": sub (MagickDrawing d) { d.circle(5.0, 25.0, 7.0, 25.0); },
+            "ellipse": sub (MagickDrawing d) { d.ellipse(5.0, 25.0, 2.0, 2.0, 0.0, 360.0); },
+            "arc": sub (MagickDrawing d) { d.arc(0.0, 20.0, 5.0, 25.0, 0.0, 90.0); },
+            "point": sub (MagickDrawing d) { d.point(1.0, 20.0); },
+            "polygon": sub (MagickDrawing d) { d.polygon(points); },
+            "polyline": sub (MagickDrawing d) { d.polyline(points); },
+            "annotation": sub (MagickDrawing d) { d.annotation(1.0, 30.0, ""); },
+            "rotate": sub (MagickDrawing d) { d.rotate(0.0); },
+            "translate": sub (MagickDrawing d) { d.translate(0.0, 0.0); },
+            "drawScale": sub (MagickDrawing d) { d.drawScale(1.0, 1.0); },
+            "skewX": sub (MagickDrawing d) { d.skewX(0.0); },
+            "skewY": sub (MagickDrawing d) { d.skewY(0.0); },
+            "push and pop": sub (MagickDrawing d) { d.push(); d.pop(); },
+        };
+        # each method that draws or sets something is here
+        list<string> methods = map $1.getName(), Class::forName("Qore::ImageMagick::MagickDrawing").getMethods(),
+            !inlist($1.getName(), ("constructor", "destructor", "copy", "push", "pop"));
+        assertEq(sort(methods), sort(keys (calls - "push and pop")));
+
+        foreach hash<auto> call in (calls.pairIterator()) {
+            MagickDrawing drawing = blackDrawing();
+            code same = sub () {
+                for (int i = 0; i < Points; ++i) {
+                    call.value(drawing);
+                }
+            };
+            code other = sub () {
+                for (int x = 0; x < Points; ++x) {
+                    drawing.point(x.toFloat(), 0.0);
+                }
+            };
+            assertEq((), run((same, other, same, other, same)), call.key);
+            # the drawing is complete, and can be drawn
+            assertEq(strmul("00", Points), pixels(drawing, Points, 1).toHex(), call.key);
+        }
+    }
+
+    growTest() {
+        MagickDrawing drawing = blackDrawing();
+        code grow = sub () {
+            for (int x = 0; x < Points; ++x) {
+                drawing.point(x.toFloat(), 0.0);
+            }
+        };
+        Queue results();
+        code draw = sub () {
+            for (int i = 0; i < 20; ++i) {
+                results.push(pixels(drawing, Points, 1).toHex());
+            }
+        };
+        assertEq((), run((grow, draw, draw)));
+        # the points come one after the other: what is drawn is always a start of the drawing
+        while (results.size()) {
+            string row = results.get();
+            assertEq(Points * 2, row.size());
+            assertFalse(row.find("ff00") >= 0, row);
+        }
+        assertEq(strmul("00", Points), pixels(drawing, Points, 1).toHex());
+    }
+
+    stateTest() {
+        MagickDrawing drawing = blackDrawing();
+        drawing.push();
+        drawing.translate(2.0, 0.0);
+        drawing.push();
+        drawing.translate(2.0, 0.0);
+        drawing.point(0.0, 0.0);
+        assertEq(<ffffffff00ffffff>, pixels(drawing, 8, 1));
+        # drawing it has not changed it
+        drawing.point(3.0, 0.0);
+        drawing.pop();
+        drawing.point(0.0, 0.0);
+        drawing.pop();
+        drawing.point(0.0, 0.0);
+        assertEq(<00ff00ff00ffff00>, pixels(drawing, 8, 1));
+        assertEq(<00ff00ff00ffff00>, pixels(drawing, 8, 1));
+    }
+
+    saveTest() {
+        MagickDrawing drawing = blackDrawing();
+        drawing.point(0.0, 0.0);
+        code save = sub () {
+            for (int i = 0; i < 20; ++i) {
+                map drawing.push(), xrange(1, Points);
+                map drawing.pop(), xrange(1, Points);
+            }
+        };
+        Queue results();
+        code draw = sub () {
+            for (int i = 0; i < 100; ++i) {
+                results.push(pixels(drawing, 1, 1).toHex());
+            }
+        };
+        assertEq((), run((save, draw, draw, draw)));
+        assertEq(300, results.size());
+        while (results.size()) {
+            assertEq("00", results.get());
+        }
+    }
+
+    emptyTest() {
+        MagickImage img(2, 1, "white");
+        MagickDrawing drawing();
+        img.draw(drawing);
+        assertEq(<ffff>, img.toData("GRAY"));
+        # it can be used afterwards
+        drawing.point(0.0, 0.0);
+        img.draw(drawing);
+        assertEq(<00ff>, img.toData("GRAY"));
+
+        if (PlatformOS != "Linux") {
+            testSkip("the memory of the process is only read on Linux");
+        }
+        # and it needs no memory that stays
+        MagickDrawing none();
+        code draw = sub (int num) {
+            for (int i = 0; i < num; ++i) {
+                img.draw(none);
+            }
+        };
+        draw(100);
+        int before = getMemory();
+        draw(2000);
+        # 2000 copies of the settings have more than 25 MB
+        assertLt(8 * 1024 * 1024, getMemory() - before);
+    }
+
+    #! Returns the memory of the process in bytes
+    private static int getMemory() {
+        File f();
+        f.open2("/proc/self/statm");
+        return f.readLine().split(" ")[1].toInt() * 4096;
+    }
+}
