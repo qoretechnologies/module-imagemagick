@@ -1455,12 +1455,16 @@ nothing MagickImage::annotate(string text, float x, float y, float angle = 0.0,
 }
 
 //! Draws vector graphics from a MagickDrawing object onto the image
-/** @param drawing the MagickDrawing object with drawing commands
+/** @param drawing the MagickDrawing object with drawing commands; what it has when this call starts is drawn, and
+    another thread can go on with it
 
     @throw IMAGEMAGICK-ERROR error drawing on the image
 */
 nothing MagickImage::draw(MagickDrawing[QoreMagickDrawing] drawing) [flags=NAMED_ARGS] {
-    img->draw(drawing->getWand(), xsink);
+    // a copy: other threads can go on with the drawing, and what is checked is what is drawn
+    // (ImageMagick also does not free its settings for a drawing that is empty and no copy)
+    DrawingWandHelper dw(drawing->copyWand());
+    img->draw(dw, xsink);
 }
 
 //! Adds a border around the image

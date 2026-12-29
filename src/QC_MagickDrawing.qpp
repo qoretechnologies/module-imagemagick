@@ -56,6 +56,8 @@ img.draw(dw);
 img.writeFile("text.png");
     @endcode
 
+    Several threads can use one drawing: each call has it for itself.
+
     @since %imagemagick 1.0
 */
 qclass MagickDrawing [arg=QoreMagickDrawing* dw; ns=Qore::ImageMagick];

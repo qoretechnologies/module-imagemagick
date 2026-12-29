@@ -35,15 +35,22 @@ QoreMagickDrawing::~QoreMagickDrawing() {
     }
 }
 
+DrawingWand* QoreMagickDrawing::copyWand() const {
+    AutoLocker al(lock);
+    return CloneDrawingWand(dw);
+}
+
 void QoreMagickDrawing::setFont(const char* font, ExceptionSink* xsink) {
     // a font file is the calling code's input
     if (checkFontAccess(font, xsink)) {
         return;
     }
+    AutoLocker al(lock);
     DrawSetFont(dw, font);
 }
 
 void QoreMagickDrawing::setFontSize(double size, ExceptionSink* xsink) {
+    AutoLocker al(lock);
     DrawSetFontSize(dw, size);
 }
 
@@ -52,10 +59,12 @@ void QoreMagickDrawing::setFontFamily(const char* family, ExceptionSink* xsink) 
     if (checkFontName(family, "font family", xsink)) {
         return;
     }
+    AutoLocker al(lock);
     DrawSetFontFamily(dw, family);
 }
 
 void QoreMagickDrawing::setFontWeight(int64 weight, ExceptionSink* xsink) {
+    AutoLocker al(lock);
     DrawSetFontWeight(dw, static_cast<size_t>(weight));
 }
 
@@ -70,60 +79,73 @@ void QoreMagickDrawing::setFontStyle(const char* style, ExceptionSink* xsink) {
             "invalid font style '%s'; valid values: normal, italic, oblique", style);
         return;
     }
+    AutoLocker al(lock);
     DrawSetFontStyle(dw, st);
 }
 
 void QoreMagickDrawing::setFillColor(const char* color, ExceptionSink* xsink) {
     PixelWandHelper pw(color);
+    AutoLocker al(lock);
     DrawSetFillColor(dw, pw);
 }
 
 void QoreMagickDrawing::setStrokeColor(const char* color, ExceptionSink* xsink) {
     PixelWandHelper pw(color);
+    AutoLocker al(lock);
     DrawSetStrokeColor(dw, pw);
 }
 
 void QoreMagickDrawing::setStrokeWidth(double width, ExceptionSink* xsink) {
+    AutoLocker al(lock);
     DrawSetStrokeWidth(dw, width);
 }
 
 void QoreMagickDrawing::setFillOpacity(double opacity, ExceptionSink* xsink) {
+    AutoLocker al(lock);
     DrawSetFillOpacity(dw, opacity);
 }
 
 void QoreMagickDrawing::setStrokeOpacity(double opacity, ExceptionSink* xsink) {
+    AutoLocker al(lock);
     DrawSetStrokeOpacity(dw, opacity);
 }
 
 void QoreMagickDrawing::line(double sx, double sy, double ex, double ey, ExceptionSink* xsink) {
+    AutoLocker al(lock);
     DrawLine(dw, sx, sy, ex, ey);
 }
 
 void QoreMagickDrawing::rectangle(double x1, double y1, double x2, double y2,
                                   ExceptionSink* xsink) {
+    AutoLocker al(lock);
     DrawRectangle(dw, x1, y1, x2, y2);
 }
 
 void QoreMagickDrawing::roundRectangle(double x1, double y1, double x2, double y2,
                                        double rx, double ry, ExceptionSink* xsink) {
+    AutoLocker al(lock);
     DrawRoundRectangle(dw, x1, y1, x2, y2, rx, ry);
 }
 
 void QoreMagickDrawing::circle(double ox, double oy, double px, double py, ExceptionSink* xsink) {
+    AutoLocker al(lock);
     DrawCircle(dw, ox, oy, px, py);
 }
 
 void QoreMagickDrawing::ellipse(double ox, double oy, double rx, double ry, double start,
                                 double end, ExceptionSink* xsink) {
+    AutoLocker al(lock);
     DrawEllipse(dw, ox, oy, rx, ry, start, end);
 }
 
 void QoreMagickDrawing::arc(double sx, double sy, double ex, double ey, double sd, double ed,
                             ExceptionSink* xsink) {
+    AutoLocker al(lock);
     DrawArc(dw, sx, sy, ex, ey, sd, ed);
 }
 
 void QoreMagickDrawing::point(double x, double y, ExceptionSink* xsink) {
+    AutoLocker al(lock);
     DrawPoint(dw, x, y);
 }
 
@@ -145,6 +167,7 @@ void QoreMagickDrawing::polygon(const QoreListNode* points, ExceptionSink* xsink
         pts[i].x = h->getKeyValue("x").getAsFloat();
         pts[i].y = h->getKeyValue("y").getAsFloat();
     }
+    AutoLocker al(lock);
     DrawPolygon(dw, count, pts.data());
 }
 
@@ -166,37 +189,46 @@ void QoreMagickDrawing::polyline(const QoreListNode* points, ExceptionSink* xsin
         pts[i].x = h->getKeyValue("x").getAsFloat();
         pts[i].y = h->getKeyValue("y").getAsFloat();
     }
+    AutoLocker al(lock);
     DrawPolyline(dw, count, pts.data());
 }
 
 void QoreMagickDrawing::annotation(double x, double y, const char* text, ExceptionSink* xsink) {
+    AutoLocker al(lock);
     DrawAnnotation(dw, x, y, reinterpret_cast<const unsigned char*>(text));
 }
 
 void QoreMagickDrawing::rotate(double degrees, ExceptionSink* xsink) {
+    AutoLocker al(lock);
     DrawRotate(dw, degrees);
 }
 
 void QoreMagickDrawing::translate(double x, double y, ExceptionSink* xsink) {
+    AutoLocker al(lock);
     DrawTranslate(dw, x, y);
 }
 
 void QoreMagickDrawing::drawScale(double x, double y, ExceptionSink* xsink) {
+    AutoLocker al(lock);
     DrawScale(dw, x, y);
 }
 
 void QoreMagickDrawing::skewX(double degrees, ExceptionSink* xsink) {
+    AutoLocker al(lock);
     DrawSkewX(dw, degrees);
 }
 
 void QoreMagickDrawing::skewY(double degrees, ExceptionSink* xsink) {
+    AutoLocker al(lock);
     DrawSkewY(dw, degrees);
 }
 
 void QoreMagickDrawing::push(ExceptionSink* xsink) {
+    AutoLocker al(lock);
     PushDrawingWand(dw);
 }
 
 void QoreMagickDrawing::pop(ExceptionSink* xsink) {
+    AutoLocker al(lock);
     PopDrawingWand(dw);
 }

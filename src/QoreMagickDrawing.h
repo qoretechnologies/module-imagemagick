@@ -31,7 +31,8 @@
 #include "ImageMagickHelper.h"
 
 //! QoreMagickDrawing - private data class for MagickDrawing Qore class
-/** Wraps a DrawingWand* for vector graphics operations.
+/** Wraps a DrawingWand* for vector graphics operations.  Each call has the wand for itself: it cannot be used by two
+    threads at the same time.  No other lock is taken while this one is held
 */
 class QoreMagickDrawing : public AbstractPrivateData {
 public:
@@ -83,10 +84,11 @@ public:
     DLLLOCAL void push(ExceptionSink* xsink);
     DLLLOCAL void pop(ExceptionSink* xsink);
 
-    //! Get internal DrawingWand
-    DLLLOCAL DrawingWand* getWand() const { return dw; }
+    //! Returns a new wand with what was drawn until now, for the caller to destroy
+    DLLLOCAL DrawingWand* copyWand() const;
 
 private:
+    mutable QoreThreadLock lock;
     DrawingWand* dw;
 };
 
