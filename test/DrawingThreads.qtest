@@ -90,6 +90,21 @@ class DrawingThreadsTest inherits QUnit::Test {
         return sub () { draw(row); };
     }
 
+    #! Returns true if ImageMagick has a font for a text
+    private static bool hasFont() {
+        MagickDrawing drawing = blackDrawing();
+        drawing.annotation(1.0, 30.0, "");
+        try {
+            pixels(drawing, 1, 1);
+        } catch (hash<ExceptionInfo> ex) {
+            if (ex.err != "IMAGEMAGICK-ERROR" || ex.desc !~ /unable to read font/) {
+                rethrow;
+            }
+            return False;
+        }
+        return True;
+    }
+
     callTest() {
         list<hash<PointInfo>> points = map <PointInfo>{"x": $1.toFloat(), "y": 20.0 + $1}, xrange(0, 3);
         hash<string, code> calls = {
@@ -138,6 +153,11 @@ class DrawingThreadsTest inherits QUnit::Test {
                 }
             };
             assertEq((), run((same, other, same, other, same)), call.key);
+            # a text cannot be drawn without a font, not even an empty one
+            if (call.key == "annotation" && !hasFont()) {
+                assertSkip("a drawing with a text is not drawn: ImageMagick has no font");
+                continue;
+            }
             # the drawing is complete, and can be drawn
             assertEq(strmul("00", Points), pixels(drawing, Points, 1).toHex(), call.key);
         }
