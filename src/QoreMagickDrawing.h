@@ -93,8 +93,11 @@ private:
     //! The number of calls of push() without a pop()
     unsigned open_states = 0;
 
-    //! The most of them: the memory for drawing them grows faster than their number
-    static constexpr unsigned MaxOpenStates = 128;
+    //! The most of them
+    /** ImageMagick copies the whole text of the drawing for each one, and indents each line by their number: the memory
+        for drawing grows with the length of the drawing times this number, and with its square for more of them
+    */
+    static constexpr unsigned MaxOpenStates = 16;
 };
 
 #endif // _QORE_IMAGEMAGICK_QOREMAGICKDRAWING_H

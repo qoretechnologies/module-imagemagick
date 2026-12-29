@@ -210,8 +210,8 @@ class DrawingThreadsTest inherits QUnit::Test {
         drawing.point(0.0, 0.0);
         code save = sub () {
             for (int i = 0; i < 20; ++i) {
-                map drawing.push(), xrange(1, Points);
-                map drawing.pop(), xrange(1, Points);
+                map drawing.push(), xrange(1, 16);
+                map drawing.pop(), xrange(1, 16);
             }
         };
         Queue results();
@@ -232,19 +232,19 @@ class DrawingThreadsTest inherits QUnit::Test {
         # without a push(), pop() has no effect
         drawing.pop();
         code open = sub () {
-            for (int i = 0; i < 32; ++i) {
+            for (int i = 0; i < 4; ++i) {
                 drawing.push();
             }
         };
         assertEq((), run((open, open, open, open)));
-        assertThrows("IMAGEMAGICK-LIMIT-ERROR", "up to 128", \drawing.push());
+        assertThrows("IMAGEMAGICK-LIMIT-ERROR", "up to 16 ", \drawing.push());
         # what is drawn is as before, and there is room for another one after a pop()
         drawing.point(1.0, 0.0);
         assertEq("ff00ff", pixels(drawing, 3, 1).toHex());
         drawing.pop();
         drawing.push();
         assertThrows("IMAGEMAGICK-LIMIT-ERROR", \drawing.push());
-        for (int i = 0; i < 130; ++i) {
+        for (int i = 0; i < 20; ++i) {
             drawing.pop();
         }
         # the number of all calls has no limit
