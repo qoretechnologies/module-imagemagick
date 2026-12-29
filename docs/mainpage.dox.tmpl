@@ -161,7 +161,10 @@ binary png = img.toData("PNG");
     |\c time|120 seconds|time for one call
 
     @ref Qore::ImageMagick::MagickImage::getLimits() "MagickImage::getLimits()" returns the limits in force.  What
-    exceeds a limit is refused with \c IMAGEMAGICK-LIMIT-ERROR, which names the limit.
+    exceeds a limit is refused with \c IMAGEMAGICK-LIMIT-ERROR, which names the limit.  A
+    @ref Qore::ImageMagick::MagickDrawing "MagickDrawing" can also have up to 128 calls of
+    @ref Qore::ImageMagick::MagickDrawing::push() "push()" without a
+    @ref Qore::ImageMagick::MagickDrawing::pop() "pop()".
 
     - The module never raises a limit: a lower one in ImageMagick's security policy (\c policy.xml) stays.
     - To set another limit than the module's, set ImageMagick's environment variable before the process starts:

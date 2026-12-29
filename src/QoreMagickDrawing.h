@@ -90,6 +90,11 @@ public:
 private:
     mutable QoreThreadLock lock;
     DrawingWand* dw;
+    //! The number of calls of push() without a pop()
+    unsigned open_states = 0;
+
+    //! The most of them: the memory for drawing them grows faster than their number
+    static constexpr unsigned MaxOpenStates = 128;
 };
 
 #endif // _QORE_IMAGEMAGICK_QOREMAGICKDRAWING_H

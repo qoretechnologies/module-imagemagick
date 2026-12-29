@@ -225,10 +225,20 @@ void QoreMagickDrawing::skewY(double degrees, ExceptionSink* xsink) {
 
 void QoreMagickDrawing::push(ExceptionSink* xsink) {
     AutoLocker al(lock);
-    PushDrawingWand(dw);
+    if (open_states == MaxOpenStates) {
+        xsink->raiseException("IMAGEMAGICK-LIMIT-ERROR", "a drawing can have up to %u calls of push() without a pop()",
+            MaxOpenStates);
+        return;
+    }
+    if (PushDrawingWand(dw) == MagickTrue) {
+        ++open_states;
+    }
 }
 
 void QoreMagickDrawing::pop(ExceptionSink* xsink) {
     AutoLocker al(lock);
-    PopDrawingWand(dw);
+    // without a push() before it, this has no effect
+    if (open_states && PopDrawingWand(dw) == MagickTrue) {
+        --open_states;
+    }
 }
