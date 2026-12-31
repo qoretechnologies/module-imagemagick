@@ -12,7 +12,7 @@
     framework for use with Qorus. It registers the \c "imagemagick" factory with the following
     provider tree:
 
-    @code{.py}
+    @verbatim
     imagemagick{}/
       image/                        # Container: image operations
         resize                      # Resize with filter selection
@@ -37,7 +37,7 @@
         format                      # Convert image format
       info/                         # Container: information
         get                         # Get image metadata
-    @endcode
+    @endverbatim
 
     All image operations accept either \c input_path (file path) or \c data (binary) as input,
     with an optional \c output_format to control the output format. All return binary \c data
@@ -46,9 +46,10 @@
     @par Using Data Provider to Resize:
     @code{.py}
 %modern
+%requires DataProvider
 %requires ImageMagickDataProvider
 
-AbstractDataProvider dp = DataProvider::getFactoryObjectFromStringEx("imagemagick{}/image/resize");
+AbstractDataProvider dp = DataProvider::getFactoryObjectFromString("imagemagick{}/image/resize");
 hash<auto> result = dp.doRequest({
     "data": input_binary,
     "width": 800,
@@ -62,7 +63,9 @@ printf("Output: %dx%d %s (%d bytes)\n", result.width, result.height, result.form
 
     @par Using Data Provider to Get Image Info:
     @code{.py}
-AbstractDataProvider dp = DataProvider::getFactoryObjectFromStringEx("imagemagick{}/info/get");
+%requires DataProvider
+%requires ImageMagickDataProvider
+AbstractDataProvider dp = DataProvider::getFactoryObjectFromString("imagemagick{}/info/get");
 hash<auto> info = dp.doRequest({"data": image_binary});
 printf("Format: %s, Size: %dx%d, Colors: %d\n", info.format, info.width, info.height, info.colors);
     @endcode

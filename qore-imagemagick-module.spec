@@ -11,7 +11,7 @@
 %bcond_without tests
 %bcond_without docs
 Name: qore-imagemagick-module
-Version: 1.2.1
+Version: 1.2.2
 Release: 1%{?dist}
 Summary: Image processing and conversion providers for Qore
 License: MIT

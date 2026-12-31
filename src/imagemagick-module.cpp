@@ -39,7 +39,7 @@ QoreNamespace ImageMagickNs("Qore::ImageMagick");
 
 extern "C" DLLEXPORT void imagemagick_qore_module_desc(QoreModuleInfo& mod_info) {
     mod_info.name = "imagemagick";
-    mod_info.version = "1.1.0";
+    mod_info.version = PACKAGE_VERSION;
     mod_info.desc = "Qore ImageMagick module for image processing and manipulation";
     mod_info.author = "Qore Technologies, s.r.o.";
     mod_info.url = "https://github.com/qoretechnologies/module-imagemagick";
